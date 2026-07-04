@@ -115,7 +115,9 @@ export function mountProposalBanner({ host, api, pollMs = DEFAULT_POLL_MS } = {}
           ? "Refused: the chart has live marbles — try again once the run drains."
           : body.conflict === "proposal_stale"
             ? "Refused: the chart changed after this proposal was written — review it against the current YAML."
-            : `Failed: ${body.error || res.status}`
+            : res.status === 403
+              ? "Applying a proposal requires a loopback connection to the daemon (it installs code) — open this chart from the host, not over the tailnet."
+              : `Failed: ${body.error || res.status}`
       errEl.hidden = false
       setBusy(false)
     } catch {

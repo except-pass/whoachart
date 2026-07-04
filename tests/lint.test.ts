@@ -209,3 +209,33 @@ function chartWith(nodes: ChartNode[]): Chart {
   for (let i = 0; i < nodes.length - 1; i++) edges.push({ from: nodes[i].id, to: nodes[i + 1].id })
   return { name: "t", nodes, edges }
 }
+
+test("heartbeat off with an events filter but no agent gates still warns (events-only branch)", () => {
+  const c: Chart = {
+    ...chartWith([node("in", "source"), node("out", "end")]),
+    supervisor: { brief: "b", heartbeat: "off", events: ["failed"], improve: "off" },
+  }
+  const w = lintChart(c).warnings.find((x) => x.code === "heartbeat-off-no-backstop")
+  expect(w).toBeTruthy()
+  expect(w!.message).toContain("events: failed")
+  expect(w!.node).toBeUndefined() // no gate → no click-to-node target
+})
+
+test("lintChart never throws on a hand-built supervised chart missing zod defaults", () => {
+  // events undefined (skipped the schema) must not TypeError inside lint.
+  const c = {
+    ...chartWith([node("in", "source"), node("out", "end")]),
+    supervisor: { brief: "b", heartbeat: "off" },
+  } as unknown as Chart
+  expect(() => lintChart(c)).not.toThrow()
+})
+
+test("improve on with no project warns; with a project set, quiet", () => {
+  const base = chartWith([node("in", "source"), node("out", "end")])
+  const noProject: Chart = { ...base, supervisor: { brief: "b", heartbeat: "10m", events: [], improve: "propose" } }
+  expect(lintChart(noProject).warnings.map((w) => w.code)).toContain("improve-without-project")
+  const withProject: Chart = { ...base, supervisor: { brief: "b", heartbeat: "10m", events: [], improve: "propose", project: "whoachart" } }
+  expect(lintChart(withProject).warnings.map((w) => w.code)).not.toContain("improve-without-project")
+  const off: Chart = { ...base, supervisor: { brief: "b", heartbeat: "10m", events: [], improve: "off" } }
+  expect(lintChart(off).warnings.map((w) => w.code)).not.toContain("improve-without-project")
+})

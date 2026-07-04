@@ -290,9 +290,15 @@ export class Daemon {
     this.runManager = new RunSupervisorManager({
       launcher: this.launcher,
       clock: this.opts.clock ?? realClock,
-      // publicUrl, not baseUrl: briefs embed curl commands the spawned session
-      // must actually reach (same reason as the widget loop).
-      apiBase: this.publicUrl,
+      // baseUrl (loopback), NOT publicUrl: the supervisor session's curl
+      // commands run on the daemon's own host (Tinstar spawns tmux locally), and
+      // its report/proposal writes are loopback-gated (writeGate). publicUrl is
+      // for the widget/browser surface — a tailnet WHOACHART_PUBLIC_URL there
+      // would source the agent's writes from the tailnet IP and 403 them. The
+      // agent-node signal URL already uses baseUrl for the same reason. (A
+      // genuinely remote-Tinstar split would need a write-scoped token seam —
+      // the residual writeGate already reserves for it.)
+      apiBase: this.baseUrl,
       // Lazy: agentSpaceId resolves later in start(), before any chart loads.
       spaceId: () => this.agentSpaceId,
       tinstarBase: process.env.TINSTAR_URL,
@@ -900,7 +906,17 @@ export class Daemon {
     this.rt404(name)
     const raw = await readFile(this.proposalPath(name), "utf8").catch(() => null)
     if (raw === null) throw new ChartError(`no pending proposal for ${name}`, 404)
-    return JSON.parse(raw) as Record<string, unknown>
+    return this.parseProposal(name, raw)
+  }
+
+  // Parse a proposal sidecar with a clear error on corruption (a truncated
+  // write, a hand-edit) instead of a raw SyntaxError → opaque 400.
+  private parseProposal(name: string, raw: string): Record<string, unknown> {
+    try {
+      return JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      throw new ChartError(`pending proposal for ${name} is corrupt (unparseable JSON) — dismiss it`, 500)
+    }
   }
 
   async dismissProposal(name: string): Promise<{ dismissed: true }> {
@@ -930,7 +946,7 @@ export class Daemon {
       if (!rt) throw new ChartError(`unknown chart: ${name}`, 404)
       const raw = await readFile(this.proposalPath(name), "utf8").catch(() => null)
       if (raw === null) throw new ChartError(`no pending proposal for ${name}`, 404)
-      const prop = JSON.parse(raw) as { yaml: string; baseHash?: string; createdAt?: string }
+      const prop = this.parseProposal(name, raw) as { yaml: string; baseHash?: string; createdAt?: string }
       const live = (await rt.store.all()).filter(isLive)
       if (live.length) {
         throw new ChartError("proposal apply refused: chart has live marbles", 409, {
@@ -957,9 +973,11 @@ export class Daemon {
       // silently discard work its author got a 201 for.
       const after = await readFile(this.proposalPath(name), "utf8").catch(() => null)
       if (after !== null) {
-        const cur = JSON.parse(after) as { createdAt?: string }
-        if (cur.createdAt === prop.createdAt) await unlink(this.proposalPath(name)).catch(() => {})
-        else logLine(name, `a newer proposal arrived during apply — left pending`)
+        // A corrupt sidecar here (concurrent truncated write) → leave it pending
+        // rather than unlink blindly; the apply itself already succeeded.
+        const cur = (() => { try { return JSON.parse(after) as { createdAt?: string } } catch { return null } })()
+        if (cur && cur.createdAt === prop.createdAt) await unlink(this.proposalPath(name)).catch(() => {})
+        else logLine(name, `a newer or unparseable proposal arrived during apply — left pending`)
       }
       logLine(name, `improvement proposal applied (backup ${basename(backup)})`)
       return { name, warnings: res.warnings, backup: basename(backup) }

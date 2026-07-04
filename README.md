@@ -230,14 +230,19 @@ nodes:
   - { id: route, type: human, decider: agent, config: {} }
 ```
 
-Two cautions. **`heartbeat: off`** removes the backstop that re-surfaces a
+Cautions. **`heartbeat: off`** removes the backstop that re-surfaces a
 dropped doorbell — a wedged gate can then sit unnoticed (lint warns about this
 combination). **`improve: auto`** lets the agent apply its own proposal with no
 human review; don't enable it on charts that ingest untrusted external content
 (webhook payloads, third-party API responses) — the improving agent reads that
 content, and chart YAML is executable shell. Applies are refused while any
 marble is live and when the chart changed since the proposal was written; the
-prior YAML is always backed up first.
+prior YAML is always backed up first. **Applying or dismissing a proposal is
+loopback-only** (it installs code, so it rides the same trust gate as chart
+writes) — do it from the daemon's host, not a tailnet browser. Set
+**`supervisor.project`** to the chart's repo so the agent can read the current
+chart to author a faithful improvement (the API never serves raw chart YAML;
+lint warns when `improve` is on without a project).
 
 ---
 

@@ -28,6 +28,9 @@ beforeEach(() => {
         if (url.pathname.includes("wc-gone")) {
           return Response.json({ ok: false, error: { code: "NOT_FOUND" } }, { status: 404 })
         }
+        if (url.pathname.includes("wc-soft")) {
+          return Response.json({ ok: false, error: { code: "SOFT" } }, { status: 200 })
+        }
         return Response.json({ ok: true })
       }
       if (req.method === "DELETE" && /^\/api\/sessions\/[^/]+$/.test(url.pathname)) {
@@ -106,4 +109,11 @@ test("enterPrompt returns false (never throws) on non-OK and on unreachable serv
   expect(await c.enterPrompt("wc-gone", "x")).toBe(false)
   const dead = new TinstarClient("http://127.0.0.1:1")
   expect(await dead.enterPrompt("wc-run-x-1", "x")).toBe(false)
+})
+
+test("enterPrompt honors Tinstar's soft-failure envelope (200 {ok:false} → false)", async () => {
+  const c = new TinstarClient(base)
+  // "wc-soft" → the fake returns HTTP 200 but {ok:false} in the body.
+  const ok = await c.enterPrompt("wc-soft", "x")
+  expect(ok).toBe(false)
 })

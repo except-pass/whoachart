@@ -28,6 +28,12 @@ node_modules/
 # roborev snapshots
 /.roborev/
 
+# Supervised-run artifacts written next to charts (reports, pending proposals,
+# pre-apply backups) — machine-local run state, not source.
+*.reports/
+*.proposal.json
+*.yaml.*.bak
+
 # Brand assets are intentionally tracked despite the *.png/*.svg rules above
 !docs/assets/**
 !logo-concepts/**

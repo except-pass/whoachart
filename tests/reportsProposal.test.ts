@@ -239,3 +239,14 @@ test("an oversized proposal is rejected before parsing", async () => {
   const padded = CHART + `\n# ${"x".repeat(513 * 1024)}`
   expect((await post("/api/charts/demo/proposal", { yaml: padded })).status).toBe(400)
 })
+
+test("a corrupt proposal sidecar surfaces a clear 500, not an opaque parse crash", async () => {
+  await post("/api/charts/demo/proposal", { yaml: CHART.replace("top secret operational notes", "v2") })
+  // Truncate the sidecar on disk to simulate a partial write / hand-edit.
+  await writeFile(join(chartsDir, "demo.proposal.json"), '{"yaml": "name: demo', "utf8")
+  const get = await fetch(`${base}/api/charts/demo/proposal`)
+  expect(get.status).toBe(500)
+  expect(await get.text()).toContain("corrupt")
+  const apply = await post("/api/charts/demo/proposal/apply", {})
+  expect(apply.status).toBe(500)
+})

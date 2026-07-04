@@ -79,15 +79,22 @@ async function main(): Promise<void> {
   // inside Daemon.start(): tests boot many Daemons per process and per-daemon
   // process.once handlers would leak listeners. Stops run-supervisor sessions
   // (a stopped session keeps its name, so the next boot's 409-reclaim or sweep
-  // finishes the job), bounded so a hung Tinstar can't block exit. The
-  // WHOACHART_SPACE path registers its own richer teardown in start(); these
-  // fire alongside it harmlessly (dispose is idempotent).
-  for (const sig of ["SIGTERM", "SIGINT"] as const) {
-    process.once(sig, () => {
-      console.log(`[whoachart] ${sig} — stopping run supervisor sessions`)
-      const grace = new Promise((r) => setTimeout(r, 3000))
-      void Promise.race([daemon.disposeRunSupervisors(), grace]).finally(() => process.exit(0))
-    })
+  // finishes the job), bounded so a hung Tinstar can't block exit.
+  //
+  // SKIPPED when WHOACHART_SPACE is set: start() already registers a RICHER
+  // teardown there (dispose the run manager AND remove widgets, then exit). Two
+  // handlers on one signal both run — and this one would win the race, because
+  // disposeRunSupervisors resolves in a microtask once start()'s handler already
+  // emptied the run map, so process.exit(0) fires before start()'s widget
+  // teardown completes and the widgets leak. One owner per signal.
+  if (!process.env.WHOACHART_SPACE) {
+    for (const sig of ["SIGTERM", "SIGINT"] as const) {
+      process.once(sig, () => {
+        console.log(`[whoachart] ${sig} — stopping run supervisor sessions`)
+        const grace = new Promise((r) => setTimeout(r, 3000))
+        void Promise.race([daemon.disposeRunSupervisors(), grace]).finally(() => process.exit(0))
+      })
+    }
   }
   createControlApi(daemon, port)
   // Opt-in: auto-pick-up of chart files dropped into the store dir (no restart).
