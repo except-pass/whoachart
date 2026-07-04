@@ -71,8 +71,9 @@ export function buildRetroPrompt(chart: Chart, apiBase: string, runId: string, t
     `RETRO: run ${runId} of chart "${chart.name}" has drained — no live marbles remain. Do the following, then end your session.`,
     ``,
     `1. Review the run: GET ${chartUrl}/marbles (and your own transcript). What ran, what you decided at gates, what failed and why.`,
+    `   Prior runs' reports are at GET ${chartUrl}/reports (one at /reports/<runId>) — check them for recurring patterns before judging this run in isolation.`,
     `2. Write the run report (markdown):`,
-    `   curl -X POST ${chartUrl}/report -H 'Content-Type: application/json' -d '{"runId":"${runId}","markdown":"..."}'`,
+    `   curl -X POST ${chartUrl}/reports -H 'Content-Type: application/json' -d '{"runId":"${runId}","markdown":"..."}'`,
     `   Cover: what ran, gate decisions, exceptions and how they were handled, improvement observations.`,
   ]
   if (improve !== "off") {

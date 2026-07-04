@@ -297,13 +297,10 @@ export class Daemon {
       spaceId: () => this.agentSpaceId,
       tinstarBase: process.env.TINSTAR_URL,
       log: logLine,
-      // Boot-sweep source: session names known to Tinstar. getState is on
-      // TinstarClient but not the minimal CanvasControl — probe structurally so
-      // fakes without it simply skip the sweep.
+      // Boot-sweep source: session names known to Tinstar. getState is an
+      // OPTIONAL CanvasControl capability — fakes without it skip the sweep.
       listSessions: async () => {
-        const getState = (this.opts.client as { getState?: () => Promise<Record<string, unknown> | null> }).getState
-        if (!getState) return null
-        const state = await getState.call(this.opts.client)
+        const state = (await this.opts.client.getState?.()) ?? null
         if (!state) return null
         const sessions = (state as { sessions?: Array<{ name?: unknown }> }).sessions ?? []
         return sessions.map((s) => s?.name).filter((n): n is string => typeof n === "string")
@@ -444,8 +441,15 @@ export class Daemon {
       onChange: (m) => {
         view.apply(m)
         // Run-supervisor status tap. onChange (not onEvent) because submit()
-        // fires no event — 0→1 detection needs the persist stream.
-        this.runManager.onChange(chart.name, m)
+        // fires no event — 0→1 detection needs the persist stream. Guarded:
+        // persist() calls this on the marble critical path, and a throw from
+        // supervisor BOOKKEEPING would ride step()'s catch and mark a real
+        // marble failed (same rule as the onHookEvent guard in fireHooks).
+        try {
+          this.runManager.onChange(chart.name, m)
+        } catch (err) {
+          logLine(chart.name, `run-supervisor onChange tap failed: ${String(err).split("\n")[0]}`)
+        }
       },
       onEvent: (e) => {
         logLine(chart.name, fmtEvent(e))
@@ -453,7 +457,13 @@ export class Daemon {
         // (human/agent/end) show a meaningful timeline in the inspector.
         logs.append({ marble: e.marble, node: eventNode(e), stream: "event", line: fmtEvent(e), ts: now() })
       },
-      onHookEvent: (event, marble, node) => this.runManager.onHookEvent(chart.name, event, marble, node),
+      // Wired ONLY for supervised charts: the engine observer structuredClones
+      // the marble on every hook-vocabulary event BEFORE any filtering, so an
+      // unsupervised chart would pay the clone for nothing. A supervisor added
+      // by hot-reload still attaches — updateChart rebuilds the runtime.
+      onHookEvent: chart.supervisor
+        ? (event, marble, node) => this.runManager.onHookEvent(chart.name, event, marble, node)
+        : undefined,
       onLog: (x) => logs.append({ ...x, ts: now() }),
     })
     const marbles = await store.all()
@@ -859,6 +869,10 @@ export class Daemon {
   ): Promise<{ warnings: LintWarning[] }> {
     const rt = this.rt404(name)
     if (typeof body.yaml !== "string" || !body.yaml) throw new ChartError("expected { yaml, rationale, runId }", 400)
+    // Same disk-fill guard as reports — the writer is the same agent.
+    if (Buffer.byteLength(body.yaml, "utf8") > Daemon.REPORT_MAX_BYTES) {
+      throw new ChartError(`proposal too large (max ${Daemon.REPORT_MAX_BYTES} bytes)`, 400)
+    }
     const rationale = typeof body.rationale === "string" ? body.rationale : ""
     const runId = body.runId === undefined ? undefined : this.assertSafeRunId(body.runId)
     // Validate at POST time — an invalid proposal is rejected with the parse
@@ -916,7 +930,7 @@ export class Daemon {
       if (!rt) throw new ChartError(`unknown chart: ${name}`, 404)
       const raw = await readFile(this.proposalPath(name), "utf8").catch(() => null)
       if (raw === null) throw new ChartError(`no pending proposal for ${name}`, 404)
-      const prop = JSON.parse(raw) as { yaml: string; baseHash?: string }
+      const prop = JSON.parse(raw) as { yaml: string; baseHash?: string; createdAt?: string }
       const live = (await rt.store.all()).filter(isLive)
       if (live.length) {
         throw new ChartError("proposal apply refused: chart has live marbles", 409, {
@@ -937,7 +951,16 @@ export class Daemon {
       const backup = `${target}.${Date.now()}.bak`
       await atomicWrite(backup, current)
       const res = await this.updateChartLocked(name, prop.yaml)
-      await unlink(this.proposalPath(name)).catch(() => {})
+      // Unlink only the proposal we actually applied: saveProposal takes no
+      // mutex, so a NEW proposal POSTed during this (slow: quiesce + rebuild)
+      // apply may have overwritten the sidecar — deleting it unseen would
+      // silently discard work its author got a 201 for.
+      const after = await readFile(this.proposalPath(name), "utf8").catch(() => null)
+      if (after !== null) {
+        const cur = JSON.parse(after) as { createdAt?: string }
+        if (cur.createdAt === prop.createdAt) await unlink(this.proposalPath(name)).catch(() => {})
+        else logLine(name, `a newer proposal arrived during apply — left pending`)
+      }
       logLine(name, `improvement proposal applied (backup ${basename(backup)})`)
       return { name, warnings: res.warnings, backup: basename(backup) }
     })

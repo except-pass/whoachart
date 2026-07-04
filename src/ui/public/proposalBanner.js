@@ -9,7 +9,7 @@
 import { escHtml } from "./helpers.js"
 
 const STYLE_ID = "proposalbanner-style"
-const POLL_MS = 5000
+const DEFAULT_POLL_MS = 5000
 
 function injectStyles() {
   if (document.getElementById(STYLE_ID)) return
@@ -40,9 +40,10 @@ function injectStyles() {
   document.head.appendChild(s)
 }
 
-// Mount the proposal banner. `api(path)` builds the chart-scoped API URL.
+// Mount the proposal banner. `api(path)` builds the chart-scoped API URL;
+// `pollMs` is injectable so tests don't burn real seconds per tick.
 // Returns { unmount } — the poll must die with the view.
-export function mountProposalBanner({ host, api } = {}) {
+export function mountProposalBanner({ host, api, pollMs = DEFAULT_POLL_MS } = {}) {
   const mount = host || document.getElementById("canvas") || document.body
   let banner = null
   let disposed = false
@@ -88,7 +89,7 @@ export function mountProposalBanner({ host, api } = {}) {
   }
 
   async function act(kind) {
-    if (inFlight || !banner) return
+    if (inFlight || !banner || disposed) return
     inFlight = true
     setBusy(true)
     const errEl = banner.querySelector(".pberr")
@@ -97,6 +98,9 @@ export function mountProposalBanner({ host, api } = {}) {
       const res = await fetch(api(`/proposal${kind === "apply" ? "/apply" : ""}`), {
         method: kind === "apply" ? "POST" : "DELETE",
       })
+      // The view can unmount while the request is in flight — errEl/banner are
+      // detached then, and painting them would resurrect zombie DOM.
+      if (disposed) return
       if (res.ok) {
         // Success: the proposal is gone server-side — drop the banner NOW, not
         // on the next poll tick (a stale-looking banner reads as a failed click).
@@ -115,6 +119,7 @@ export function mountProposalBanner({ host, api } = {}) {
       errEl.hidden = false
       setBusy(false)
     } catch {
+      if (disposed) return
       errEl.textContent = "Failed: daemon unreachable"
       errEl.hidden = false
       setBusy(false)
@@ -124,17 +129,24 @@ export function mountProposalBanner({ host, api } = {}) {
   }
 
   async function tick() {
-    if (inFlight) return // don't rebuild under the user's click
+    if (inFlight || disposed) return // don't rebuild under the user's click (or after unmount)
     try {
       const res = await fetch(api(`/proposal`), { cache: "no-store" })
-      if (res.status === 404) {
-        remove() // dismissed/applied elsewhere (or never existed)
+      // Re-check both after the await: unmount mid-fetch must not resurrect the
+      // banner (with LIVE buttons — worse than a ghost), and an act() started
+      // meanwhile owns the DOM until it settles.
+      if (disposed || inFlight) return
+      // 404 = no pending proposal; 403 = tailnet view (raw chart YAML is
+      // loopback-only) — either way, nothing to show here.
+      if (res.status === 404 || res.status === 403) {
+        remove()
         return
       }
       if (!res.ok) return // transient: keep whatever is shown
       const prop = await res.json()
+      if (disposed || inFlight) return
       const stamp = prop.createdAt ?? "unknown"
-      // Rebuild-from-latest, but only on actual change — a redraw every 5s
+      // Rebuild-from-latest, but only on actual change — a redraw every tick
       // would eat the user's show-yaml toggle and error text.
       if (stamp !== shownCreatedAt) render(prop)
     } catch {
@@ -145,7 +157,7 @@ export function mountProposalBanner({ host, api } = {}) {
   let timer = null
   const loop = () => {
     void tick().finally(() => {
-      if (!disposed) timer = setTimeout(loop, POLL_MS)
+      if (!disposed) timer = setTimeout(loop, pollMs)
     })
   }
   loop()

@@ -45,16 +45,16 @@ test("no reports → no DOM at all; a report landing on a later tick mounts the 
   const { doc } = setupDom()
   const state = { reports: [] as Reports }
   stubFetch(state)
-  const { unmount } = mountReportsPanel({ api })
+  const { unmount } = mountReportsPanel({ api, pollMs: 25 })
   await settle()
   expect(doc.querySelector(".reportspanel")).toBeNull()
   // A run drains while the tab is open: next poll tick must surface it.
   state.reports = [{ runId: "abc", mtime: "2026-07-04T12:00:00.000Z" }]
-  await new Promise((r) => setTimeout(r, 5100)) // one poll period
+  await new Promise((r) => setTimeout(r, 80)) // a couple of poll periods
   expect(doc.querySelector(".reportspanel")).not.toBeNull()
   expect(doc.querySelector(".rpcount")?.textContent).toBe("1")
   unmount()
-}, 10_000)
+})
 
 test("rows render newest-first capped at 20; click-through renders escaped markdown", async () => {
   const { doc, click } = setupDom()
@@ -63,7 +63,7 @@ test("rows render newest-first capped at 20; click-through renders escaped markd
     reports.push({ runId: `r${String(i).padStart(2, "0")}`, mtime: `2026-07-04T12:${String(59 - i).padStart(2, "0")}:00.000Z` })
   }
   stubFetch({ reports, bodies: { r00: "# heading\n<script>alert(1)</script>" } })
-  const { unmount } = mountReportsPanel({ api })
+  const { unmount } = mountReportsPanel({ api, pollMs: 25 })
   await settle()
   const rows = doc.querySelectorAll(".rprow")
   expect(rows.length).toBe(20) // capped
@@ -81,22 +81,52 @@ test("unmount stops the poller and removes the DOM", async () => {
   const { doc } = setupDom()
   const state = { reports: [{ runId: "abc", mtime: "2026-07-04T12:00:00.000Z" }] }
   const calls = stubFetch(state)
-  const { unmount } = mountReportsPanel({ api })
+  const { unmount } = mountReportsPanel({ api, pollMs: 25 })
   await settle()
   expect(doc.querySelector(".reportspanel")).not.toBeNull()
   unmount()
   expect(doc.querySelector(".reportspanel")).toBeNull()
   const after = calls.length
-  await new Promise((r) => setTimeout(r, 5100))
+  await new Promise((r) => setTimeout(r, 80))
   expect(calls.length).toBe(after) // no ticks after unmount — hidden pollers are the bug
-}, 10_000)
+})
 
 test("REGRESSION (Tinstar proxy): the panel emits no root-relative href/src", async () => {
   const { doc } = setupDom()
   stubFetch({ reports: [{ runId: "abc", mtime: "2026-07-04T12:00:00.000Z" }] })
-  const { unmount } = mountReportsPanel({ api })
+  const { unmount } = mountReportsPanel({ api, pollMs: 25 })
   await settle()
   const html = doc.querySelector(".reportspanel")!.innerHTML
   expect(html).not.toMatch(/(href|src)="\//)
+  unmount()
+})
+
+test("REGRESSION (zombie DOM): a tick resolving after unmount must not resurrect the panel", async () => {
+  const { doc } = setupDom()
+  let release!: (v: unknown) => void
+  const gate = new Promise((r) => { release = r })
+  ;(globalThis as any).fetch = async () => {
+    await gate
+    return { ok: true, status: 200, json: async () => ({ reports: [{ runId: "abc", mtime: "2026-07-04T12:00:00.000Z" }] }) }
+  }
+  const { unmount } = mountReportsPanel({ api, pollMs: 25 })
+  await settle() // first tick awaiting the gated fetch
+  unmount()
+  release({})
+  await settle()
+  expect(doc.querySelector(".reportspanel")).toBeNull()
+})
+
+test("a list that shrinks to empty clears stale rows instead of latching them", async () => {
+  const { doc } = setupDom()
+  const state = { reports: [{ runId: "abc", mtime: "2026-07-04T12:00:00.000Z" }] }
+  stubFetch(state)
+  const { unmount } = mountReportsPanel({ api, pollMs: 25 })
+  await settle()
+  expect(doc.querySelectorAll(".rprow").length).toBe(1)
+  state.reports = [] // purge while the tab is open
+  await new Promise((r) => setTimeout(r, 80))
+  expect(doc.querySelectorAll(".rprow").length).toBe(0)
+  expect(doc.querySelector(".rpcount")?.textContent).toBe("0")
   unmount()
 })

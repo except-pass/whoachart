@@ -41,6 +41,10 @@ interface RunEpoch {
   drained: boolean
   reaped: boolean
   sawExit: boolean
+  // Run drained before the spawn resolved AND the retro could not ride the
+  // create-body brief (drain landed while the create was in flight). The
+  // spawn-resolve handler delivers it via the queue as a fallback.
+  retroPending: boolean
   queue: QueuedPrompt[]
   pumping: boolean
   stopHeartbeat: (() => void) | null
@@ -210,10 +214,19 @@ export class RunSupervisorManager {
     if (!this.opts.listSessions || !this.opts.launcher) return
     const sessions = await this.opts.listSessions().catch(() => null)
     if (!sessions) return
-    for (const [name, state] of this.states) {
+    // Exempt EVERY attached chart's current session, not just the sweeping
+    // chart's own — chart "jira"'s prefix also matches "jira-morning"'s
+    // sessions, and a just-recovered sibling run must not be collateral.
+    const current = new Set<string>()
+    for (const st of this.states.values()) if (st.run) current.add(st.run.session)
+    for (const [name] of this.states) {
       const prefix = `${sanitizeSessionName(`wc-run-${name}`)}-`
       for (const s of sessions) {
-        if (!s.startsWith(prefix) || s === state.run?.session) continue
+        if (!s.startsWith(prefix) || current.has(s)) continue
+        // Sibling guard: a session belongs to THIS chart only when the
+        // remainder is a bare base36 runId. A sibling chart's session always
+        // carries another dash (its own name segment) before its runId.
+        if (!/^[0-9a-z]+$/.test(s.slice(prefix.length))) continue
         this.log(name, `sweeping stale run supervisor session ${s}`)
         void this.opts.launcher.deleteSession(s).catch(() => {})
       }
@@ -247,6 +260,19 @@ export class RunSupervisorManager {
     if (state.run && !state.run.drained) return // idempotence: one session per epoch
     const runId = this.runIdFor(state)
     const session = sanitizeSessionName(`wc-run-${state.chart.name}-${runId}`)
+    // Retry-after-drain: Engine.retry preserves the marble's createdAt, so a
+    // retried marble recomputes the DRAINED epoch's exact session name. The 409
+    // stale-clear path reclaims the name physically (killing any undelivered
+    // retro with it — unavoidable once the name is reused), but the old epoch's
+    // still-armed reaper would later delete the NEW run's live session by that
+    // same name. Disarm it and mark the old epoch reaped before spawning.
+    const prev = state.run
+    if (prev && prev.session === session) {
+      prev.cancelReaper?.()
+      prev.cancelReaper = null
+      prev.reaped = true
+      this.log(state.chart.name, `run ${runId} reuses drained run's session name — old reaper disarmed`)
+    }
     const run: RunEpoch = {
       runId,
       session,
@@ -255,6 +281,7 @@ export class RunSupervisorManager {
       drained: false,
       reaped: false,
       sawExit: false,
+      retroPending: false,
       queue: [],
       pumping: false,
       stopHeartbeat: null,
@@ -269,21 +296,46 @@ export class RunSupervisorManager {
   private spawn(chart: Chart, run: RunEpoch, recovered: boolean): void {
     const launcher = this.opts.launcher!
     const attempt = (): void => {
+      // Exception-safe like the heartbeat/reaper bodies: this runs from bare
+      // retry timers AND synchronously under onChange (via startRun) — a sync
+      // throw here (e.g. brief building) would otherwise ride step()'s catch
+      // and fail the very marble that opened the run.
+      try {
+        this.attemptSpawn(chart, run, recovered, attempt)
+      } catch (err) {
+        this.log(chart.name, `run supervisor spawn attempt threw: ${String(err).split("\n")[0]}`)
+      }
+    }
+    attempt()
+  }
+
+  private attemptSpawn(chart: Chart, run: RunEpoch, recovered: boolean, attempt: () => void): void {
+    const launcher = this.opts.launcher!
+    {
       const state = this.states.get(chart.name)
       // Chart deleted, epoch superseded, or already reaped while a retry was
       // pending — the retry timer is epoch-owned, so just stop.
       if (!state || state.run !== run || run.spawned || run.reaped) return
+      // A run that already drained gets its retro IN the create-body brief: the
+      // brief rides the CLI's launch argv (boot-safe), while an enter-prompt
+      // flushed at spawn-resolve lands in a still-booting CLI, returns 200, and
+      // vanishes — exactly the fast-failing runs that need the retro most.
+      const foldRetro = run.drained && run.retroPending
       launcher
         .spawnSession({
           name: run.session,
           // publicUrl (not baseUrl): the brief embeds curl commands the spawned
           // session must actually reach (same reason as the widget loop).
-          prompt: buildRunBrief(chart, this.opts.apiBase, {
-            runId: run.runId,
-            session: run.session,
-            recovered,
-            tinstarBase: this.opts.tinstarBase,
-          }),
+          prompt:
+            buildRunBrief(chart, this.opts.apiBase, {
+              runId: run.runId,
+              session: run.session,
+              recovered,
+              tinstarBase: this.opts.tinstarBase,
+            }) +
+            (foldRetro
+              ? `\n\nThe run ALREADY drained while you were starting. Skip the watch phase and go straight to the retro below.\n\n${this.retroText(chart, run)}`
+              : ""),
           project: run.sup.project,
           cliTemplate: run.sup.cli_template,
           spaceId: this.opts.spaceId?.(),
@@ -303,10 +355,16 @@ export class RunSupervisorManager {
             }
             run.spawned = true
             this.log(chart.name, `run supervisor spawned name=${run.session} run=${run.runId}`)
+            if (foldRetro) run.retroPending = false // delivered via the brief
+            if (run.retroPending) {
+              // Drained DURING the spawn flight (after the create body was
+              // sent): the brief couldn't carry the retro, so the queue must —
+              // accepting the residual boot-window risk for this narrow case.
+              run.retroPending = false
+              this.enqueue(chart.name, run, { text: this.retroText(chart, run), retro: true })
+            }
             if (!run.drained) this.startHeartbeat(chart.name, run)
-            // Drained-while-spawning (fast or fast-failing runs): the queue
-            // already holds the buffered doorbells AND the retro — flush it all.
-            // The retro is exactly what such runs need most.
+            // Flush buffered doorbells (and the fallback retro, when queued).
             this.pump(chart.name, run)
           },
           (err) => {
@@ -333,7 +391,12 @@ export class RunSupervisorManager {
           },
         )
     }
-    attempt()
+  }
+
+  // Retro content comes from the epoch's spawn-time supervisor snapshot; the
+  // report/proposal contract is chart-name-based, so the live chart def is fine.
+  private retroText(chart: Chart, run: RunEpoch): string {
+    return buildRetroPrompt({ ...chart, supervisor: run.sup }, this.opts.apiBase, run.runId, this.opts.tinstarBase)
   }
 
   private drain(state: ChartState, run: RunEpoch): void {
@@ -342,26 +405,28 @@ export class RunSupervisorManager {
     run.stopHeartbeat?.()
     run.stopHeartbeat = null
     this.log(state.chart.name, `run ${run.runId} drained — sending retro, reaper in ${Math.round(this.reaperMs / 1000)}s`)
-    // The retro rides the SAME serial queue as doorbells (Tinstar's send-keys is
-    // not atomic — concurrent sends interleave into garbage), flushed now if the
-    // session is up, or on spawn-resolve for a drained-while-spawning run.
-    // Retro content comes from the epoch's spawn-time chart snapshot semantics:
-    // sup was snapshotted, but the report/proposal contract is chart-name-based,
-    // so the live chart def is fine here.
-    this.enqueue(state.chart.name, run, {
-      text: buildRetroPrompt(
-        { ...state.chart, supervisor: run.sup },
-        this.opts.apiBase,
-        run.runId,
-        this.opts.tinstarBase,
-      ),
-      retro: true,
-    })
+    if (run.spawned) {
+      // The retro rides the SAME serial queue as doorbells (Tinstar's send-keys
+      // is not atomic — concurrent sends interleave into garbage).
+      this.enqueue(state.chart.name, run, { text: this.retroText(state.chart, run), retro: true })
+    } else {
+      // Drained before the session exists: the retro rides the CREATE-BODY
+      // brief instead (boot-safe launch argv — an enter-prompt at spawn-resolve
+      // lands in a booting CLI and silently vanishes with a 200).
+      run.retroPending = true
+    }
     // Reaper: deletes THIS epoch's session by name. Deliberately NOT gated on
     // epoch currency — a next run starting inside the grace must not leave this
-    // session immortal. dispose() cancelling the timer is the only out.
+    // session immortal. dispose() cancelling the timer (and startRun disarming
+    // it on a name-reusing retry) are the only outs.
     run.cancelReaper = this.clock.setTimer(this.reaperMs, () => {
       try {
+        // Ownership check: if a NEWER live epoch holds this very session name
+        // (retry-after-drain reuse that slipped past startRun's disarm — e.g.
+        // this callback was already dispatched), deleting by name would kill
+        // the new run's session. Belt-and-braces with startRun's disarm.
+        const curRun = this.states.get(state.chart.name)?.run
+        if (curRun && curRun !== run && curRun.session === run.session && !curRun.reaped) return
         run.reaped = true
         const launcher = this.opts.launcher
         if (!launcher) return

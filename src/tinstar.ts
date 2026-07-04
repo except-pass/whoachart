@@ -1,6 +1,7 @@
 import { writeFile, mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { sanitizeSessionName } from "./supervisor"
 
 export interface ArtifactPlacement {
   name?: string
@@ -97,6 +98,10 @@ export interface CanvasControl {
   ensureSpace(name: string, create?: boolean): Promise<string | null>
   // Remove a browser widget by id. Best-effort: returns false on failure.
   deleteBrowserWidget(id: string): Promise<boolean>
+  // Raw Tinstar state snapshot (sessions, runs, widgets…). OPTIONAL because
+  // minimal canvas fakes don't need it; consumers (the run manager's boot
+  // sweep) probe and skip when absent. null = Tinstar unreachable.
+  getState?(): Promise<Record<string, unknown> | null>
 }
 
 export class TinstarClient implements ArtifactSink, SessionLauncher, CanvasControl {
@@ -140,14 +145,20 @@ export class TinstarClient implements ArtifactSink, SessionLauncher, CanvasContr
   }
 
   async spawnSession(opts: SpawnSessionOpts): Promise<{ name: string }> {
-    // tmux reads "." as a pane separator — session names must be [a-z0-9-]
-    const name = opts.name.toLowerCase().replace(/[^a-z0-9-]/g, "-")
+    // Canonical sanitizer shared with the run manager (supervisor.ts) — the
+    // manager must KNOW the final name for tracking/reaping, so a private copy
+    // here could silently diverge from what callers believe they spawned.
+    const name = sanitizeSessionName(opts.name)
     const res = await fetch(`${this.baseUrl}/api/sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       // The kickoff prompt MUST be in the creation request — a separate
       // prompt POST races CLI boot and is silently dropped.
       body: JSON.stringify({ ...opts, name, backend: "tmux" }),
+      // Bounded: the run manager's retry loop only advances when this call
+      // SETTLES — a hung (not refused) Tinstar would otherwise stall spawning
+      // forever while doorbells buffer.
+      signal: AbortSignal.timeout(30_000),
     })
     const body = (await res.json().catch(() => ({}))) as any
     if (!res.ok || body?.ok === false) {
@@ -159,6 +170,7 @@ export class TinstarClient implements ArtifactSink, SessionLauncher, CanvasContr
   async stopSession(name: string): Promise<void> {
     await fetch(`${this.baseUrl}/api/sessions/${encodeURIComponent(name)}/stop`, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000), // shutdown paths await this — never hang them
     }).catch(() => {})
   }
 
@@ -168,6 +180,7 @@ export class TinstarClient implements ArtifactSink, SessionLauncher, CanvasContr
     // already sanitized to [a-z0-9-], so encodeURIComponent is just belt-and-braces.
     await fetch(`${this.baseUrl}/api/sessions/${encodeURIComponent(name)}`, {
       method: "DELETE",
+      signal: AbortSignal.timeout(10_000), // reaper/sweep callers assume bounded settling
     }).catch(() => {})
   }
 

@@ -70,7 +70,7 @@ const post = (path: string, body: unknown) =>
 // --- reports ---
 
 test("report round-trip: POST stores, list shows newest-first, GET returns the markdown", async () => {
-  expect((await post("/api/charts/demo/report", { runId: "abc123", markdown: "# run went fine" })).status).toBe(201)
+  expect((await post("/api/charts/demo/reports", { runId: "abc123", markdown: "# run went fine" })).status).toBe(201)
   const list = (await (await fetch(`${base}/api/charts/demo/reports`)).json()) as any
   expect(list.reports.map((r: any) => r.runId)).toEqual(["abc123"])
   const one = (await (await fetch(`${base}/api/charts/demo/reports/abc123`)).json()) as any
@@ -81,7 +81,7 @@ test("report round-trip: POST stores, list shows newest-first, GET returns the m
 })
 
 test("a traversal runId is rejected before any fs op, on both write and read", async () => {
-  const w = await post("/api/charts/demo/report", { runId: "../../evil", markdown: "x" })
+  const w = await post("/api/charts/demo/reports", { runId: "../../evil", markdown: "x" })
   expect(w.status).toBe(400)
   const r = await fetch(`${base}/api/charts/demo/reports/..%2F..%2Fevil`)
   expect(r.status).toBe(400)
@@ -91,29 +91,29 @@ test("a traversal runId is rejected before any fs op, on both write and read", a
 })
 
 test("report validation: missing runId, missing markdown, oversized markdown, unknown chart", async () => {
-  expect((await post("/api/charts/demo/report", { markdown: "x" })).status).toBe(400)
-  expect((await post("/api/charts/demo/report", { runId: "a1" })).status).toBe(400)
-  expect((await post("/api/charts/demo/report", { runId: "a1", markdown: "y".repeat(513 * 1024) })).status).toBe(400)
-  expect((await post("/api/charts/ghost/report", { runId: "a1", markdown: "x" })).status).toBe(404)
+  expect((await post("/api/charts/demo/reports", { markdown: "x" })).status).toBe(400)
+  expect((await post("/api/charts/demo/reports", { runId: "a1" })).status).toBe(400)
+  expect((await post("/api/charts/demo/reports", { runId: "a1", markdown: "y".repeat(513 * 1024) })).status).toBe(400)
+  expect((await post("/api/charts/ghost/reports", { runId: "a1", markdown: "x" })).status).toBe(404)
 })
 
 test("report writes are loopback-only", async () => {
   server.stop(true)
   server = createControlApi(daemon, 0, { resolveAddr: () => "100.64.0.7" }) // tailnet peer, not loopback
   base = `http://localhost:${server.port}`
-  const res = await post("/api/charts/demo/report", { runId: "a1", markdown: "x" })
+  const res = await post("/api/charts/demo/reports", { runId: "a1", markdown: "x" })
   expect(res.status).toBe(403)
   // Reads still ride the base trust gate (tailnet allowed).
   expect((await fetch(`${base}/api/charts/demo/reports`)).status).toBe(200)
 })
 
 test("chart delete keeps reports by default (audit) and wipes them with purge", async () => {
-  await post("/api/charts/demo/report", { runId: "keep1", markdown: "x" })
+  await post("/api/charts/demo/reports", { runId: "keep1", markdown: "x" })
   await daemon.deleteChart("demo", { force: true })
   expect(await readdir(join(chartsDir, "demo.reports"))).toEqual(["run-keep1.md"])
   // Re-register and delete with purge.
   await daemon.registerChart(CHART)
-  await post("/api/charts/demo/report", { runId: "keep2", markdown: "x" })
+  await post("/api/charts/demo/reports", { runId: "keep2", markdown: "x" })
   await daemon.deleteChart("demo", { force: true, purge: true })
   const files = await readdir(chartsDir)
   expect(files.some((f) => f === "demo.reports")).toBe(false)
@@ -213,4 +213,29 @@ test("/def exposes supervisor config with a brief PRESENCE flag — never the te
   expect(JSON.stringify(def)).not.toContain("top secret") // redaction regression
   const plain = (await (await fetch(`${base}/api/charts/plain/def`)).json()) as any
   expect(plain.supervisor).toBeUndefined()
+})
+
+// --- review-hardening regressions (ce-code-review findings) ---
+
+test("REGRESSION: GET /proposal is loopback-only — raw chart YAML never reaches the tailnet", async () => {
+  const improved = CHART.replace("top secret operational notes", "still secret notes")
+  await post("/api/charts/demo/proposal", { yaml: improved })
+  server.stop(true)
+  server = createControlApi(daemon, 0, { resolveAddr: () => "100.64.0.7" }) // tailnet peer
+  base = `http://localhost:${server.port}`
+  const res = await fetch(`${base}/api/charts/demo/proposal`)
+  expect(res.status).toBe(403) // /def redacts for the tailnet; raw YAML must not bypass it
+  expect(await res.text()).not.toContain("still secret notes")
+})
+
+test("REGRESSION: chart delete clears a pending proposal even without purge", async () => {
+  await post("/api/charts/demo/proposal", { yaml: CHART.replace("top secret operational notes", "v2") })
+  await daemon.deleteChart("demo", { force: true })
+  await daemon.registerChart(CHART) // same name, fresh chart
+  expect((await fetch(`${base}/api/charts/demo/proposal`)).status).toBe(404) // no ghost proposal
+})
+
+test("an oversized proposal is rejected before parsing", async () => {
+  const padded = CHART + `\n# ${"x".repeat(513 * 1024)}`
+  expect((await post("/api/charts/demo/proposal", { yaml: padded })).status).toBe(400)
 })

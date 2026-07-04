@@ -60,21 +60,21 @@ test("no pending proposal → no banner; one landing mid-session appears on a po
   const { doc } = setupDom()
   const state: StubState = { proposal: null }
   stubFetch(state)
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   expect(doc.querySelector(".propbanner")).toBeNull()
   state.proposal = PROPOSAL
-  await new Promise((r) => setTimeout(r, 5100))
+  await new Promise((r) => setTimeout(r, 80))
   const banner = doc.querySelector(".propbanner")
   expect(banner).not.toBeNull()
   expect(banner!.textContent).toContain("tighter brief")
   unmount()
-}, 10_000)
+})
 
 test("Dismiss removes the banner immediately", async () => {
   const { doc, click } = setupDom()
   stubFetch({ proposal: { ...PROPOSAL } })
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   click(doc.querySelector(".pbbtn.dismiss"))
   await settle()
@@ -85,7 +85,7 @@ test("Dismiss removes the banner immediately", async () => {
 test("successful Apply removes the banner immediately — not on the next poll tick", async () => {
   const { doc, click } = setupDom()
   stubFetch({ proposal: { ...PROPOSAL }, applyResponse: { status: 200, body: {} } })
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   click(doc.querySelector(".pbbtn.apply"))
   await settle()
@@ -96,7 +96,7 @@ test("successful Apply removes the banner immediately — not on the next poll t
 test("a 409 refusal keeps the banner, paints the reason inline, and re-enables the buttons", async () => {
   const { doc, click } = setupDom()
   stubFetch({ proposal: { ...PROPOSAL }, applyResponse: { status: 409, body: { conflict: "live_marbles", error: "refused" } } })
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   click(doc.querySelector(".pbbtn.apply"))
   await settle()
@@ -112,7 +112,7 @@ test("a 409 refusal keeps the banner, paints the reason inline, and re-enables t
 test("proposal_stale refusal names the staleness", async () => {
   const { doc, click } = setupDom()
   stubFetch({ proposal: { ...PROPOSAL }, applyResponse: { status: 409, body: { conflict: "proposal_stale" } } })
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   click(doc.querySelector(".pbbtn.apply"))
   await settle()
@@ -123,7 +123,7 @@ test("proposal_stale refusal names the staleness", async () => {
 test("buttons disable while a request is in flight (no double-fire)", async () => {
   const { doc, click } = setupDom()
   const calls = stubFetch({ proposal: { ...PROPOSAL }, applyDelay: 60, applyResponse: { status: 200, body: {} } })
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   const apply = doc.querySelector(".pbbtn.apply") as any
   click(apply)
@@ -137,7 +137,7 @@ test("buttons disable while a request is in flight (no double-fire)", async () =
 test("show yaml toggles the escaped YAML block; poll redraw doesn't clobber it while unchanged", async () => {
   const { doc, click } = setupDom()
   stubFetch({ proposal: { ...PROPOSAL, yaml: "name: demo\n# <script>alert(1)</script>" } })
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   click(doc.querySelector(".pbtoggle"))
   const banner = doc.querySelector(".propbanner")!
@@ -149,8 +149,34 @@ test("show yaml toggles the escaped YAML block; poll redraw doesn't clobber it w
 test("REGRESSION (Tinstar proxy): the banner emits no root-relative href/src", async () => {
   const { doc } = setupDom()
   stubFetch({ proposal: { ...PROPOSAL } })
-  const { unmount } = mountProposalBanner({ api })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
   await settle()
   expect(doc.querySelector(".propbanner")!.innerHTML).not.toMatch(/(href|src)="\//)
+  unmount()
+})
+
+test("REGRESSION (zombie DOM): a tick resolving after unmount must not resurrect the banner", async () => {
+  const { doc } = setupDom()
+  // Fetch that never resolves until released — models unmount racing a tick.
+  let release!: (v: unknown) => void
+  const gate = new Promise((r) => { release = r })
+  ;(globalThis as any).fetch = async () => {
+    await gate
+    return { ok: true, status: 200, json: async () => ({ ...PROPOSAL }) }
+  }
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
+  await settle() // first tick is now awaiting the gated fetch
+  unmount()
+  release({})
+  await settle()
+  expect(doc.querySelector(".propbanner")).toBeNull() // no live-buttoned zombie
+})
+
+test("a 403 (loopback-only proposal read from a tailnet view) shows no banner", async () => {
+  const { doc } = setupDom()
+  ;(globalThis as any).fetch = async () => ({ ok: false, status: 403, json: async () => ({}) })
+  const { unmount } = mountProposalBanner({ api, pollMs: 25 })
+  await settle()
+  expect(doc.querySelector(".propbanner")).toBeNull()
   unmount()
 })

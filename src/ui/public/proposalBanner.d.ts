@@ -2,4 +2,5 @@
 export function mountProposalBanner(opts?: {
   host?: Element
   api?: (path: string) => string
+  pollMs?: number
 }): { unmount(): void }
