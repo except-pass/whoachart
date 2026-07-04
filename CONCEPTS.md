@@ -4,7 +4,7 @@
 
 ## Relationships
 
-A Chart owns its Nodes and Edges. A Marble flows through one Chart, entering at a source Node and traversing one Edge at a time until it reaches an end. Hooks, Triggers, and a Supervisor are chart-level concerns: Triggers create Marbles, Hooks observe a Marble's lifecycle, and a Supervisor oversees the Chart's runs.
+A Chart owns its Nodes and Edges. A Marble flows through one Chart, entering at a source Node and traversing one Edge at a time until it reaches an end. Live Marbles constitute a Run. Hooks, Triggers, and a Supervisor are chart-level concerns: Triggers create Marbles, Hooks observe a Marble's lifecycle, and a Supervisor oversees one Run of the Chart, filing a Run report when it drains.
 
 ## Chart structure
 
@@ -42,4 +42,7 @@ A chart-level shell command that fires as a pure observer when a Marble crosses 
 A chart-level rule that creates a Marble automatically — on a schedule (cron or interval) or in response to an inbound webhook — rather than waiting for a manual submission. Triggers fire forward-only: ticks missed while the daemon was down are not replayed.
 
 ### Supervisor
-An optional long-lived agent session that oversees one Chart's runs. A Supervisor acts only on the gates it is permitted to decide, leaving the rest for a human; the permission marker is advisory (honored by the agent's brief), not enforced where the decision is applied.
+An optional agent session that oversees one Run end-to-end: one hidden, ephemeral session per Run, spawned when the Run starts and gone shortly after it drains. The daemon pushes it doorbell prompts on decision and exception events plus a periodic heartbeat; it acts only on the gates it is permitted to decide, leaving the rest for a human — the permission marker is advisory (honored by the agent's brief), not enforced where the decision is applied. At drain it writes a Run report, may propose (or, when so authorized, apply) an improvement to the Chart, and ends its own session.
+
+### Run report
+A markdown narrative the Supervisor files when its Run drains: what ran, what it decided at gates, exceptions and how they were handled, and improvement observations. Stored per Run alongside the Chart and readable in the Chart's UI; kept on Chart delete unless purged, like Marble run-state.
