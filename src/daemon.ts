@@ -16,7 +16,7 @@ import { LogBuffer, type LogDelta } from "./view/logBuffer"
 import { layoutChart, type Layout, type NodeBox } from "./view/layout"
 import { now, deepMerge } from "./util"
 import { Scheduler, realClock, type Clock } from "./scheduler"
-import { buildSupervisorBrief } from "./supervisor"
+import { RunSupervisorManager } from "./runSupervisor"
 import { validateForm } from "./forms"
 import type { CanvasControl, SessionLauncher, SpawnSessionOpts } from "./tinstar"
 import { SpawnSessionError } from "./tinstar"
@@ -242,7 +242,10 @@ export class Daemon {
   private collectionRegistry = new Map<string, { collection: Collection; file: string }>()
   private collectionStore?: CollectionStore
   private scheduler!: Scheduler
-  private supervisors = new Map<string, string>() // chart -> supervisor session name
+  // Per-run background supervisor lifecycle (spawn on 0→1, doorbells,
+  // heartbeat, retro-at-drain, reaper). Constructed in start() once the
+  // launcher is wrapped; buildRuntime feeds it onChange/onHookEvent taps.
+  private runManager!: RunSupervisorManager
   private agentSpaceId?: string
   // Charts that failed to parse/install at boot. Boot SKIPS a bad chart and
   // records it here rather than crashing the whole daemon (a single malformed
@@ -274,6 +277,28 @@ export class Daemon {
       logLine(chart, `trigger fire failed: ${errMsg(err)}`),
     )
     this.launcher = this.opts.launcher ? loggingLauncher(this.opts.launcher) : undefined
+    this.runManager = new RunSupervisorManager({
+      launcher: this.launcher,
+      clock: this.opts.clock ?? realClock,
+      // publicUrl, not baseUrl: briefs embed curl commands the spawned session
+      // must actually reach (same reason as the widget loop).
+      apiBase: this.publicUrl,
+      // Lazy: agentSpaceId resolves later in start(), before any chart loads.
+      spaceId: () => this.agentSpaceId,
+      tinstarBase: process.env.TINSTAR_URL,
+      log: logLine,
+      // Boot-sweep source: session names known to Tinstar. getState is on
+      // TinstarClient but not the minimal CanvasControl — probe structurally so
+      // fakes without it simply skip the sweep.
+      listSessions: async () => {
+        const getState = (this.opts.client as { getState?: () => Promise<Record<string, unknown> | null> }).getState
+        if (!getState) return null
+        const state = await getState.call(this.opts.client)
+        if (!state) return null
+        const sessions = (state as { sessions?: Array<{ name?: unknown }> }).sessions ?? []
+        return sessions.map((s) => s?.name).filter((n): n is string => typeof n === "string")
+      },
+    })
     // Global registration is schema-only (for chart parsing/config validation);
     // the wired agent node is instance-scoped so this daemon's launcher/baseUrl
     // never leak to another Daemon in the same process via the module-global map.
@@ -303,8 +328,7 @@ export class Daemon {
         logLine("daemon", `confining widgets to space "${this.opts.space}" (${this.spaceId})`)
         const teardownAndExit = (sig: string): void => {
           logLine("daemon", `${sig} — removing ${this.createdWidgets.length} widget(s) from space`)
-          for (const name of [...this.supervisors.keys()]) this.stopSupervisor(name)
-          void this.teardownWidgets().finally(() => process.exit(0))
+          void Promise.allSettled([this.runManager.disposeAll(), this.teardownWidgets()]).finally(() => process.exit(0))
         }
         process.once("SIGTERM", () => teardownAndExit("SIGTERM"))
         process.once("SIGINT", () => teardownAndExit("SIGINT"))
@@ -351,6 +375,20 @@ export class Daemon {
         await this.bootLoadCollection(name, file)
       }
     }
+    // Sweep run-supervisor sessions stranded by a prior daemon life (crash
+    // between drain and reaper — timers died with the process, and background
+    // sessions are invisible, so nothing else ever collects them). Best-effort,
+    // off the boot critical path.
+    void this.runManager.sweepStale().catch(() => {})
+  }
+
+  // Shutdown seam for the production entry (main.ts registers SIGTERM/SIGINT
+  // around this) and for tests: stop every run supervisor session and clear
+  // timers. Registering signal handlers HERE would leak listeners across the
+  // many Daemons a test process boots, so the caller owns signal wiring; the
+  // space-confined path in start() already folds this into its teardown.
+  disposeRunSupervisors(): Promise<void> {
+    return this.runManager.disposeAll()
   }
 
   // Parse + register one collection manifest at boot, isolating failure: a bad
@@ -393,16 +431,27 @@ export class Daemon {
       store,
       concurrency: this.opts.concurrency,
       nodeTypes: this.nodeTypes,
-      onChange: (m) => view.apply(m),
+      onChange: (m) => {
+        view.apply(m)
+        // Run-supervisor status tap. onChange (not onEvent) because submit()
+        // fires no event — 0→1 detection needs the persist stream.
+        this.runManager.onChange(chart.name, m)
+      },
       onEvent: (e) => {
         logLine(chart.name, fmtEvent(e))
         // Lifecycle events join the per-node feed so even no-stdout nodes
         // (human/agent/end) show a meaningful timeline in the inspector.
         logs.append({ marble: e.marble, node: eventNode(e), stream: "event", line: fmtEvent(e), ts: now() })
       },
+      onHookEvent: (event, marble, node) => this.runManager.onHookEvent(chart.name, event, marble, node),
       onLog: (x) => logs.append({ ...x, ts: now() }),
     })
-    view.seed(await store.all())
+    const marbles = await store.all()
+    view.seed(marbles)
+    // Seed the run manager BEFORE resume(): resumed marbles stream onChange
+    // immediately, and an unseeded tally would double-count the first
+    // transition (double-spawn) or corrupt the drain arithmetic.
+    this.runManager.attach(chart, marbles)
     await engine.resume()
     return { chart, engine, store, view, logs, layout: layoutChart(chart), start: findStart(chart), file }
   }
@@ -412,88 +461,7 @@ export class Daemon {
     this.runtimes.set(chart.name, rt)
     this.ensureWidgetLoop(chart)
     this.armTriggers(chart)
-    this.ensureSupervisor(chart)
     return rt
-  }
-
-  // Keep one long-lived supervisor session per chart that has a `supervisor:`
-  // block. Tolerates Tinstar being down: logs and retries on a timer, never
-  // crashes the daemon (mirrors ensureWidgetLoop). No-op without a launcher.
-  private ensureSupervisor(chart: Chart, retryMs = 15_000): void {
-    if (!chart.supervisor || !this.launcher) return
-    if (this.supervisors.has(chart.name)) return
-    const sessionName = `wc-sup-${chart.name}`.toLowerCase().replace(/[^a-z0-9-]/g, "-")
-    const sup = chart.supervisor
-    // Guards a one-shot recovery: on the first 409 (name already taken) we clear
-    // the stale session and respawn immediately. If a subsequent attempt still
-    // conflicts, we fall back to the timer instead of a delete↔spawn hot loop.
-    let staleCleared = false
-    const attempt = (): void => {
-      // Bail if the chart was deleted/replaced while a retry was pending, or a
-      // prior attempt already landed the session.
-      if (!this.runtimes.has(chart.name) || this.supervisors.has(chart.name)) return
-      this.launcher!.spawnSession({
-        name: sessionName,
-        // publicUrl (not baseUrl): the brief embeds control-API curl commands the
-        // spawned session must actually reach; baseUrl is always loopback, while
-        // publicUrl honors WHOACHART_PUBLIC_URL for remote/tailnet deployments
-        // (same reason ensureWidgetLoop uses publicUrl).
-        prompt: buildSupervisorBrief(chart, this.publicUrl),
-        project: sup.project,
-        cliTemplate: sup.cli_template,
-        spaceId: this.agentSpaceId,
-        focus: false, // a background overseer must not yank the user's viewport
-      }).then(
-        () => {
-          // The chart may have been deleted while spawn was in flight; its
-          // stopSupervisor ran before this session existed. Tear down the
-          // late-landing session instead of leaking it.
-          if (!this.runtimes.has(chart.name)) {
-            void this.launcher!.stopSession(sessionName).catch(() => {})
-            logLine(chart.name, `supervisor spawned after delete — stopping orphan ${sessionName}`)
-            return
-          }
-          this.supervisors.set(chart.name, sessionName); logLine(chart.name, `supervisor spawned name=${sessionName}`)
-        },
-        (err) => {
-          // A 409 means a prior supervisor session for this chart — gone stale
-          // after a daemon restart but still holding the name in Tinstar — blocks
-          // the create-only spawn. Without intervention this 409s on every retry
-          // and the supervisor never comes back. Clear the stale record once (the
-          // documented DELETE /api/sessions/<name> workaround) and respawn at once.
-          // Other failures (Tinstar down) are transient, so just retry on the timer.
-          const conflict = err instanceof SpawnSessionError && err.status === 409
-          if (conflict && !staleCleared) {
-            staleCleared = true
-            logLine(chart.name, `supervisor name ${sessionName} held by a stale session — clearing and respawning`)
-            this.launcher!.deleteSession(sessionName).then(
-              () => attempt(),
-              (delErr) => {
-                logLine(chart.name, `supervisor stale-session clear failed (${String(delErr).split("\n")[0]}); retrying in ${retryMs / 1000}s`)
-                const t = setTimeout(attempt, retryMs)
-                ;(t as unknown as { unref?: () => void }).unref?.()
-              },
-            )
-            return
-          }
-          logLine(chart.name, `supervisor spawn failed (${String(err).split("\n")[0]}); retrying in ${retryMs / 1000}s`)
-          const t = setTimeout(attempt, retryMs)
-          ;(t as unknown as { unref?: () => void }).unref?.()
-        },
-      )
-    }
-    attempt()
-  }
-
-  // Stop a chart's supervisor session (delete path). Fire-and-forget; a rejecting
-  // launcher must not surface as an unhandled rejection.
-  private stopSupervisor(name: string): void {
-    const session = this.supervisors.get(name)
-    if (!session || !this.launcher) return
-    this.supervisors.delete(name)
-    void this.launcher.stopSession(session).catch((err) =>
-      logLine(name, `supervisor stop failed for ${session}: ${String(err).split("\n")[0]}`),
-    )
   }
 
   // (Re)arm a chart's time-based triggers. Idempotent: arm() disarms first, so
@@ -765,7 +733,9 @@ export class Daemon {
       }
       this.runtimes.delete(name)
       this.scheduler.disarm(name)
-      this.stopSupervisor(name)
+      // Fire-and-forget: dispose stops the run-supervisor session best-effort
+      // and clears its timers; a rejecting launcher never blocks the delete.
+      void this.runManager.dispose(name)
       await unlink(rt.file).catch((err) => {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
       })

@@ -75,6 +75,20 @@ async function main(): Promise<void> {
     agentSpace: process.env.WHOACHART_AGENT_SPACE || undefined,
   })
   await daemon.start()
+  // Graceful-shutdown seam, registered HERE (the production entry) rather than
+  // inside Daemon.start(): tests boot many Daemons per process and per-daemon
+  // process.once handlers would leak listeners. Stops run-supervisor sessions
+  // (a stopped session keeps its name, so the next boot's 409-reclaim or sweep
+  // finishes the job), bounded so a hung Tinstar can't block exit. The
+  // WHOACHART_SPACE path registers its own richer teardown in start(); these
+  // fire alongside it harmlessly (dispose is idempotent).
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    process.once(sig, () => {
+      console.log(`[whoachart] ${sig} — stopping run supervisor sessions`)
+      const grace = new Promise((r) => setTimeout(r, 3000))
+      void Promise.race([daemon.disposeRunSupervisors(), grace]).finally(() => process.exit(0))
+    })
+  }
   createControlApi(daemon, port)
   // Opt-in: auto-pick-up of chart files dropped into the store dir (no restart).
   // Needs a writable store dir; the manual POST /api/charts/reload always works.

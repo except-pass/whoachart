@@ -21,6 +21,13 @@ export class FakeCanvas implements CanvasControl {
     this.panned.push(name)
     return this.panResult
   }
+  // Raw state snapshot for the run manager's boot sweep. null (default) models
+  // "Tinstar down / not queryable" — the sweep skips. Seed `state` with
+  // { sessions: [{ name }] } to simulate leftover sessions.
+  state: Record<string, unknown> | null = null
+  async getState(): Promise<Record<string, unknown> | null> {
+    return this.state
+  }
   async ensureSpace(name: string, _create = true): Promise<string | null> {
     this.spaceRequests.push(name)
     return this.spaceResult
