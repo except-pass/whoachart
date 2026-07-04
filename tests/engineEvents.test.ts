@@ -78,3 +78,96 @@ test("a failure emits a failed event with the error", async () => {
   const failed = events.find((e) => e.type === "failed") as Extract<EngineEvent, { type: "failed" }>
   expect(failed.error).toContain("kapow")
 })
+
+// --- onHookEvent observer (supervised runs) — the hook-vocabulary seam the run
+// supervisor's doorbells hang on. Independent of the chart's hooks: block.
+
+import { registerNodeType as regNT, clearRegistry as clearReg } from "../src/registry"
+import { registerBuiltins as regBuiltins } from "../src/nodeTypes"
+import { z as zod } from "zod"
+import { MarbleStore as MStore } from "../src/store"
+import { mkdtempSync as mkdtmp } from "node:fs"
+import { tmpdir as osTmp } from "node:os"
+import { join as pjoin } from "node:path"
+import type { Chart as ChartT, HookEvent as HookEventT } from "../src/types"
+
+function obsStore(): MStore {
+  return new MStore(mkdtmp(pjoin(osTmp(), "wc-ohe-")))
+}
+
+const obsChart = (nodes: ChartT["nodes"], edges: ChartT["edges"]): ChartT => ({ name: "ohe", nodes, edges })
+
+async function observedRun(chart: ChartT, start: string, observer?: (e: HookEventT) => void) {
+  const st = obsStore()
+  await st.init()
+  const events: { event: HookEventT; node: string; marble: string }[] = []
+  const eng = new Engine({
+    chart,
+    store: st,
+    onHookEvent: (event, marble, node) => {
+      events.push({ event, node: node.id, marble: marble.id })
+      observer?.(event)
+    },
+  })
+  const m = newMarble(chart.name, start)
+  await eng.submit(m)
+  await eng.drain()
+  return { events, marble: () => st.load(m.id) }
+}
+
+test("onHookEvent sees the full seven-name vocabulary across a run, without a hooks: block", async () => {
+  clearReg(); regBuiltins()
+  const c = obsChart(
+    [
+      { id: "in", type: "source", config: {} },
+      { id: "work", type: "shell", config: { on_enter: "true" } },
+      { id: "out", type: "end", config: { outcome: "success" } },
+    ],
+    [{ from: "in", to: "work", name: "go" }, { from: "work", to: "out" }],
+  )
+  const { events, marble } = await observedRun(c, "in")
+  expect((await marble())?.status).toBe("done")
+  const names = events.map((e) => e.event)
+  // start is the derived first-enter; leave/traverse fire per hop; end at the sink.
+  expect(names).toContain("start")
+  expect(names).toContain("enter")
+  expect(names).toContain("leave")
+  expect(names).toContain("traverse")
+  expect(names).toContain("end")
+})
+
+test("onHookEvent reports blocked at a gate and failed on a throwing node", async () => {
+  clearReg(); regBuiltins()
+  regNT({ type: "waiter", configSchema: zod.object({}).passthrough(), run: async () => ({ block: true }) })
+  regNT({ type: "boom", configSchema: zod.object({}).passthrough(), run: async () => { throw new Error("boom") } })
+
+  const gated = obsChart(
+    [{ id: "in", type: "source", config: {} }, { id: "gate", type: "waiter", config: {} }],
+    [{ from: "in", to: "gate" }],
+  )
+  const g = await observedRun(gated, "in")
+  expect(g.events.map((e) => e.event)).toContain("blocked")
+
+  const failing = obsChart(
+    [{ id: "in", type: "source", config: {} }, { id: "bad", type: "boom", config: {} }],
+    [{ from: "in", to: "bad" }],
+  )
+  const f = await observedRun(failing, "in")
+  expect(f.events.map((e) => e.event)).toContain("failed")
+  expect((await f.marble())?.status).toBe("failed")
+})
+
+test("a throwing onHookEvent observer never changes the marble's outcome", async () => {
+  clearReg(); regBuiltins()
+  const c = obsChart(
+    [
+      { id: "in", type: "source", config: {} },
+      { id: "out", type: "end", config: { outcome: "success" } },
+    ],
+    [{ from: "in", to: "out" }],
+  )
+  const { marble } = await observedRun(c, "in", () => {
+    throw new Error("observer boom")
+  })
+  expect((await marble())?.status).toBe("done")
+})
