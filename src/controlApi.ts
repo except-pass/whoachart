@@ -214,6 +214,44 @@ export function createControlApi(daemon: Daemon, port: number, opts: ControlApiO
           return json(daemon.snapshot(p[2]))
         }
 
+        // Run reports (supervised runs). Writes are loopback-only like every
+        // other chart-adjacent write; reads ride the base trust gate.
+        if (p[0] === "api" && p[1] === "charts" && p[2] && p[3] === "report" && !p[4] && req.method === "POST") {
+          const blocked = writeGate(addr)
+          if (blocked) return blocked
+          const body = (await req.json().catch(() => ({}))) as any
+          return json(await daemon.saveReport(p[2], body.runId, body.markdown), 201)
+        }
+        if (p[0] === "api" && p[1] === "charts" && p[2] && p[3] === "reports" && req.method === "GET") {
+          if (p[4]) return json(await daemon.getReport(p[2], p[4]))
+          return json({ reports: await daemon.listReports(p[2]) })
+        }
+
+        // Improvement proposal (supervised runs): one pending per chart.
+        // POST validates through parseChart+lintChart BEFORE storing; apply is
+        // the single guarded seam the UI Apply button and auto-mode share.
+        if (p[0] === "api" && p[1] === "charts" && p[2] && p[3] === "proposal") {
+          if (req.method === "POST" && p[4] === "apply" && !p[5]) {
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            return json(await daemon.applyProposal(p[2]))
+          }
+          if (req.method === "POST" && !p[4]) {
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            const body = (await req.json().catch(() => ({}))) as any
+            return json(await daemon.saveProposal(p[2], body), 201)
+          }
+          if (req.method === "GET" && !p[4]) {
+            return json(await daemon.getProposal(p[2]))
+          }
+          if (req.method === "DELETE" && !p[4]) {
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            return json(await daemon.dismissProposal(p[2]))
+          }
+        }
+
         // Live-output delta for one node (inspector live feed). since defaults to
         // 0 (NaN-safe) and is clamped non-negative — a negative ?since is truthy
         // and would otherwise match every ring entry ("replay everything").
