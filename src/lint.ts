@@ -159,7 +159,10 @@ export function lintChart(chart: Chart): LintResult {
   // the control API deliberately never serves raw chart YAML (secrets) — so
   // without a project directory the agent can't read the current chart to
   // improve it faithfully, only /def's redacted topology. Advisory nudge.
-  if (chart.supervisor && chart.supervisor.improve !== "off" && !chart.supervisor.project) {
+  // `?? "off"`: same never-throw defensiveness as events above — a hand-built
+  // chart skips zod's `improve` default, and an undefined improve is off, not on
+  // (else the warning reads `improve is "undefined"`).
+  if (chart.supervisor && ["propose", "auto"].includes(chart.supervisor.improve ?? "off") && !chart.supervisor.project) {
     push({
       level: "warn",
       code: "improve-without-project",

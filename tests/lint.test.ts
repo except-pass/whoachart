@@ -239,3 +239,12 @@ test("improve on with no project warns; with a project set, quiet", () => {
   const off: Chart = { ...base, supervisor: { brief: "b", heartbeat: "10m", events: [], improve: "off" } }
   expect(lintChart(off).warnings.map((w) => w.code)).not.toContain("improve-without-project")
 })
+
+test("a hand-built chart with undefined improve is treated as off (no misleading warning)", () => {
+  const c = {
+    ...chartWith([node("in", "source"), node("out", "end")]),
+    supervisor: { brief: "b" }, // no improve, no project — skipped zod defaults
+  } as unknown as Chart
+  const codes = lintChart(c).warnings.map((w) => w.code)
+  expect(codes).not.toContain("improve-without-project") // undefined improve = off
+})

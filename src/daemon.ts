@@ -339,12 +339,10 @@ export class Daemon {
         // same space; process-global because runShell reads from process.env.
         process.env.WHOACHART_TINSTAR_SPACE = this.spaceId
         logLine("daemon", `confining widgets to space "${this.opts.space}" (${this.spaceId})`)
-        const teardownAndExit = (sig: string): void => {
-          logLine("daemon", `${sig} — removing ${this.createdWidgets.length} widget(s) from space`)
-          void Promise.allSettled([this.runManager.disposeAll(), this.teardownWidgets()]).finally(() => process.exit(0))
-        }
-        process.once("SIGTERM", () => teardownAndExit("SIGTERM"))
-        process.once("SIGINT", () => teardownAndExit("SIGINT"))
+        // Signal teardown is NOT registered here — main.ts owns the single
+        // always-installed handler and calls shutdown() (which tears down these
+        // widgets too). Registering a second handler here regressed the
+        // space-resolution-FAILED path to zero handlers.
       } else {
         // Clear any stale value (e.g. a prior daemon in this process) so the
         // fallback path can't leak another run's space id to shell nodes.
@@ -395,11 +393,17 @@ export class Daemon {
     void this.runManager.sweepStale().catch(() => {})
   }
 
-  // Shutdown seam for the production entry (main.ts registers SIGTERM/SIGINT
-  // around this) and for tests: stop every run supervisor session and clear
-  // timers. Registering signal handlers HERE would leak listeners across the
-  // many Daemons a test process boots, so the caller owns signal wiring; the
-  // space-confined path in start() already folds this into its teardown.
+  // Shutdown seam for the production entry (main.ts registers ONE SIGTERM/SIGINT
+  // handler around this) and for tests: stop every run supervisor session AND
+  // tear down any space-confined widgets. Registering signal handlers HERE would
+  // leak listeners across the many Daemons a test process boots, so the caller
+  // owns signal wiring — a single owner, always installed, disposes both.
+  // teardownWidgets no-ops when no widgets were created (unset space).
+  shutdown(): Promise<void> {
+    return Promise.allSettled([this.runManager.disposeAll(), this.teardownWidgets()]).then(() => {})
+  }
+
+  // Narrower seam kept for tests that only exercise run-supervisor disposal.
   disposeRunSupervisors(): Promise<void> {
     return this.runManager.disposeAll()
   }

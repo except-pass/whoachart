@@ -517,3 +517,11 @@ test("REGRESSION: a launcher that throws SYNCHRONOUSLY never fails the triggerin
   })
   expect(done.status).toBe("done") // marble unaffected by supervisor machinery blowing up
 })
+
+test("shutdown() disposes run-supervisor sessions (the single always-installed handler's seam)", async () => {
+  const { daemon, launcher } = await rig(GATE_CHART(), "gated.yaml")
+  await daemon.submit("gated", { start: "scan" })
+  const sup = await waitFor(async () => launcher.spawned[0] ?? null)
+  await daemon.shutdown() // main.ts's handler calls this regardless of WHOACHART_SPACE / space resolution
+  expect(launcher.stopped).toContain(sup.name)
+})
