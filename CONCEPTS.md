@@ -30,6 +30,9 @@ A Marble carries context that steps merge into as it advances, and moves through
 ### Marble status
 The lifecycle state of a Marble: *queued* (awaiting its next step), *running* (a step is executing), *blocked* (paused at a gate, awaiting an external signal to resume), *done* (reached an end successfully), or *failed* (a step errored or could not route).
 
+### Run
+One live epoch of a Chart's activity: it begins when the Chart's count of live Marbles (queued, running, or blocked) rises from zero, and drains when that count returns to zero with at least one Marble exited (done or failed). A Run is emergent from Marble statuses — nothing declares it — and a Marble parked at a gate keeps the Run alive indefinitely.
+
 ## Chart-level automation
 
 ### Hook
