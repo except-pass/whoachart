@@ -132,6 +132,25 @@ export function lintChart(chart: Chart): LintResult {
     }
   }
 
+  // Supervisor heartbeat backstop: doorbell delivery is lossy by design (a
+  // prompt racing the CLI's boot vanishes with an OK status), and the heartbeat
+  // is the only mechanism that re-surfaces a dropped doorbell. Turning it off on
+  // a chart that expects doorbells (agent gates or a non-empty events filter)
+  // means one dropped blocked-doorbell wedges the run until a human notices —
+  // the exact failure supervision exists to prevent. Advisory: the author may
+  // have an external nudge; we warn, never block.
+  if (chart.supervisor?.heartbeat === "off") {
+    const agentGates = chart.nodes.filter((n) => n.decider === "agent").map((n) => n.id)
+    if (agentGates.length > 0 || chart.supervisor.events.length > 0) {
+      push({
+        level: "warn",
+        code: "heartbeat-off-no-backstop",
+        node: agentGates[0],
+        message: `supervisor heartbeat is off but the chart expects doorbells (${agentGates.length ? `agent gate${agentGates.length > 1 ? "s" : ""} ${agentGates.join(", ")}` : `events: ${chart.supervisor.events.join(", ")}`}) — a dropped doorbell has no re-surface mechanism`,
+      })
+    }
+  }
+
   return { errors: [], warnings }
 }
 

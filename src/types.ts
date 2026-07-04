@@ -72,8 +72,15 @@ export interface ChartTrigger {
   context?: Record<string, unknown> // static context (cron/every); merged under a webhook body
 }
 
+// Per-run supervisor config. `events` filters which lifecycle events are
+// pushed to the session as doorbells; `heartbeat` ("<n>s|m|h" or "off") is the
+// periodic nudge cadence while the run is live; `improve` is the agent's
+// chart-improvement authority at retro time. Defaults applied in schema.ts.
 export interface SupervisorSpec {
   brief: string
+  events: HookEvent[]
+  heartbeat: string
+  improve: "propose" | "auto" | "off"
   cli_template?: string
   project?: string
 }

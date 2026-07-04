@@ -61,3 +61,48 @@ test("parses optional node description and doc", () => {
   // omitting them leaves the fields undefined, not an error
   expect(chart.nodes[1].description).toBeUndefined()
 })
+
+// --- supervisor block: events / heartbeat / improve (supervised runs) ---
+
+const supervised = (block: string) => `
+name: sup
+nodes:
+  - id: a
+    type: shell
+    config: { on_enter: "echo hi" }
+  - id: b
+    type: end
+    config: { outcome: success }
+edges:
+  - { from: a, to: b }
+supervisor:
+${block}
+`
+
+test("bare supervisor block gets events/heartbeat/improve defaults", () => {
+  const chart = parseChart(supervised(`  brief: watch this`))
+  expect(chart.supervisor?.events).toEqual(["blocked", "failed"])
+  expect(chart.supervisor?.heartbeat).toBe("10m")
+  expect(chart.supervisor?.improve).toBe("propose")
+})
+
+test("supervisor events accepts hook-event names and rejects unknown ones", () => {
+  const ok = parseChart(supervised(`  brief: b\n  events: [enter, traverse]`))
+  expect(ok.supervisor?.events).toEqual(["enter", "traverse"])
+  expect(() => parseChart(supervised(`  brief: b\n  events: [bogus]`))).toThrow()
+})
+
+test("supervisor heartbeat accepts intervals and off, rejects bad grammar at parse time", () => {
+  expect(parseChart(supervised(`  brief: b\n  heartbeat: 5s`)).supervisor?.heartbeat).toBe("5s")
+  expect(parseChart(supervised(`  brief: b\n  heartbeat: off`)).supervisor?.heartbeat).toBe("off")
+  // Both bad-unit and zero must be rejected HERE (parse time), never inside a
+  // runtime timer arm.
+  expect(() => parseChart(supervised(`  brief: b\n  heartbeat: 10x`))).toThrow()
+  expect(() => parseChart(supervised(`  brief: b\n  heartbeat: 0m`))).toThrow()
+})
+
+test("supervisor improve accepts the three modes and rejects others", () => {
+  expect(parseChart(supervised(`  brief: b\n  improve: auto`)).supervisor?.improve).toBe("auto")
+  expect(parseChart(supervised(`  brief: b\n  improve: off`)).supervisor?.improve).toBe("off")
+  expect(() => parseChart(supervised(`  brief: b\n  improve: yolo`))).toThrow()
+})
