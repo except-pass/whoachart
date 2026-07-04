@@ -28,6 +28,7 @@ class AutoAgent implements SessionLauncher {
   }
   async stopSession(n: string) { this.stopped.push(n) }
   async deleteSession(_n: string) {}
+  async enterPrompt(_n: string, _t: string) { return true }
 }
 
 beforeEach(() => clearRegistry())

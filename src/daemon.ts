@@ -60,6 +60,11 @@ function loggingLauncher(inner: SessionLauncher): SessionLauncher {
       logLine("-", `session deleting name=${name}`)
       await inner.deleteSession(name)
     },
+    async enterPrompt(name: string, text: string) {
+      // No per-delivery log line — doorbells/heartbeats are frequent and the
+      // run manager logs the interesting outcomes (drops, retro) itself.
+      return inner.enterPrompt(name, text)
+    },
   }
 }
 
@@ -277,6 +282,7 @@ export class Daemon {
       spawnSession: async () => { throw new Error("no session launcher configured (agent nodes need one)") },
       stopSession: async () => {},
       deleteSession: async () => {},
+      enterPrompt: async () => false,
     }
     this.nodeTypes = new Map<string, NodeType>([
       ["agent", makeAgentNode(launcher, (m) => `${this.baseUrl}/api/charts/${m.chart}/marbles/${m.id}/signal`)],

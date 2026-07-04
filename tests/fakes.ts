@@ -53,6 +53,19 @@ export class FakeLauncher implements SessionLauncher {
     this.deleted.push(n)
     this.occupied.delete(n)
   }
+  // Prompt deliveries (doorbells, heartbeats, retro) land here. Seed
+  // `promptFailures` to make the next N enterPrompt calls return false —
+  // exercises the run manager's bounded-retry/drop paths without a real Tinstar.
+  prompts: { session: string; text: string }[] = []
+  promptFailures = 0
+  async enterPrompt(session: string, text: string) {
+    if (this.promptFailures > 0) {
+      this.promptFailures--
+      return false
+    }
+    this.prompts.push({ session, text })
+    return true
+  }
 }
 
 // Deterministic clock for scheduler tests. NOTE: advance(N*period) fires each

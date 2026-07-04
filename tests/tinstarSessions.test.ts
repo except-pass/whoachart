@@ -22,6 +22,14 @@ beforeEach(() => {
       if (req.method === "POST" && /^\/api\/sessions\/[^/]+\/stop$/.test(url.pathname)) {
         return Response.json({ ok: true })
       }
+      if (req.method === "POST" && /^\/api\/sessions\/[^/]+\/enter-prompt$/.test(url.pathname)) {
+        // "wc-gone" simulates a session Tinstar no longer knows (404) so the
+        // client's false-not-throw contract can be exercised.
+        if (url.pathname.includes("wc-gone")) {
+          return Response.json({ ok: false, error: { code: "NOT_FOUND" } }, { status: 404 })
+        }
+        return Response.json({ ok: true })
+      }
       if (req.method === "DELETE" && /^\/api\/sessions\/[^/]+$/.test(url.pathname)) {
         return Response.json({ ok: true })
       }
@@ -72,4 +80,30 @@ test("deleteSession hits the DELETE endpoint and survives errors", async () => {
   await c.deleteSession("wc-demo-m1")
   expect(calls.some((c) => c.method === "DELETE" && c.path === "/api/sessions/wc-demo-m1")).toBe(true)
   await c.deleteSession("missing/${weird}") // must not throw even if server 404s
+})
+
+// --- background flag + enterPrompt (supervised runs) ---
+
+test("spawnSession forwards background:true in the create body", async () => {
+  const c = new TinstarClient(base)
+  await c.spawnSession({ name: "wc-run-x-1", prompt: "brief", background: true, focus: false })
+  const post = calls.find((c) => c.path === "/api/sessions")!
+  expect(post.body.background).toBe(true)
+  expect(post.body.focus).toBe(false)
+})
+
+test("enterPrompt POSTs body key `prompt` and returns true on ok", async () => {
+  const c = new TinstarClient(base)
+  const ok = await c.enterPrompt("wc-run-x-1", "doorbell!")
+  expect(ok).toBe(true)
+  const post = calls.find((c) => c.path === "/api/sessions/wc-run-x-1/enter-prompt")!
+  // Tinstar's route reads `prompt` — a `{text}` body would 200 and deliver nothing.
+  expect(post.body.prompt).toBe("doorbell!")
+})
+
+test("enterPrompt returns false (never throws) on non-OK and on unreachable server", async () => {
+  const c = new TinstarClient(base)
+  expect(await c.enterPrompt("wc-gone", "x")).toBe(false)
+  const dead = new TinstarClient("http://127.0.0.1:1")
+  expect(await dead.enterPrompt("wc-run-x-1", "x")).toBe(false)
 })

@@ -42,6 +42,11 @@ export interface SpawnSessionOpts {
   // honors it where supported (default there is focus:true = today's behavior),
   // else it's an ignored field and the session focuses as before.
   focus?: boolean
+  // Born-hidden session: off the canvas, hierarchy, and inbox, but fully
+  // commandable (enterPrompt below). Forwarded in the create body; a Tinstar
+  // without background-session support ignores the field and the session spawns
+  // visible — degraded but functional, same style as spaceId/focus above.
+  background?: boolean
 }
 
 // Thrown by spawnSession on a non-OK response. Carries the HTTP status so
@@ -62,6 +67,13 @@ export interface SessionLauncher {
   // session still holds its name and 409s a same-name create, so respawning a
   // supervisor after a daemon restart needs this to clear the stale record.
   deleteSession(name: string): Promise<void>
+  // Deliver a prompt to an ALREADY-RUNNING session (doorbells, heartbeats, the
+  // retro). Best-effort: resolves false on any failure, never throws — callers
+  // treat delivery as lossy and lean on their own backstops. CAVEAT: Tinstar's
+  // enter-prompt is raw tmux send-keys and returns 200 whenever the session
+  // exists, even while the CLI is still booting (the text vanishes) — a true
+  // return does NOT prove the prompt was seen.
+  enterPrompt(name: string, text: string): Promise<boolean>
 }
 
 export interface EnsureWidgetOpts {
@@ -157,6 +169,21 @@ export class TinstarClient implements ArtifactSink, SessionLauncher, CanvasContr
     await fetch(`${this.baseUrl}/api/sessions/${encodeURIComponent(name)}`, {
       method: "DELETE",
     }).catch(() => {})
+  }
+
+  async enterPrompt(name: string, text: string): Promise<boolean> {
+    // Body key is `prompt` — Tinstar's route ignores anything else (a `{text}`
+    // body "succeeds" and delivers nothing). Timeout-bounded so a hung Tinstar
+    // can't pile up in-flight deliveries behind the caller's serial queue.
+    const res = await fetch(`${this.baseUrl}/api/sessions/${encodeURIComponent(name)}/enter-prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: text }),
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => null)
+    if (!res || !res.ok) return false
+    const body = (await res.json().catch(() => ({}))) as any
+    return body?.ok !== false
   }
 
   async ensureBrowserWidget(opts: EnsureWidgetOpts): Promise<{ widgetId: string }> {

@@ -10,6 +10,7 @@ class FakeLauncher implements SessionLauncher {
   async spawnSession(opts: SpawnSessionOpts) { this.spawned.push(opts); return { name: opts.name } }
   async stopSession(name: string) { this.stopped.push(name) }
   async deleteSession(name: string) { this.deleted.push(name) }
+  async enterPrompt(_name: string, _text: string) { return true }
 }
 
 const node: ChartNode = {
