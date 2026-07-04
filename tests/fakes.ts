@@ -21,6 +21,13 @@ export class FakeCanvas implements CanvasControl {
     this.panned.push(name)
     return this.panResult
   }
+  // Raw state snapshot for the run manager's boot sweep. null (default) models
+  // "Tinstar down / not queryable" — the sweep skips. Seed `state` with
+  // { sessions: [{ name }] } to simulate leftover sessions.
+  state: Record<string, unknown> | null = null
+  async getState(): Promise<Record<string, unknown> | null> {
+    return this.state
+  }
   async ensureSpace(name: string, _create = true): Promise<string | null> {
     this.spaceRequests.push(name)
     return this.spaceResult
@@ -52,6 +59,19 @@ export class FakeLauncher implements SessionLauncher {
   async deleteSession(n: string) {
     this.deleted.push(n)
     this.occupied.delete(n)
+  }
+  // Prompt deliveries (doorbells, heartbeats, retro) land here. Seed
+  // `promptFailures` to make the next N enterPrompt calls return false —
+  // exercises the run manager's bounded-retry/drop paths without a real Tinstar.
+  prompts: { session: string; text: string }[] = []
+  promptFailures = 0
+  async enterPrompt(session: string, text: string) {
+    if (this.promptFailures > 0) {
+      this.promptFailures--
+      return false
+    }
+    this.prompts.push({ session, text })
+    return true
   }
 }
 

@@ -1,5 +1,6 @@
-import { readFile, unlink } from "node:fs/promises"
+import { readFile, unlink, mkdir, readdir, stat, rm } from "node:fs/promises"
 import { watch } from "node:fs"
+import { createHash } from "node:crypto"
 import { join, basename, isAbsolute } from "node:path"
 import { parseChart } from "./schema"
 import { parseCollection } from "./collectionSchema"
@@ -16,7 +17,7 @@ import { LogBuffer, type LogDelta } from "./view/logBuffer"
 import { layoutChart, type Layout, type NodeBox } from "./view/layout"
 import { now, deepMerge } from "./util"
 import { Scheduler, realClock, type Clock } from "./scheduler"
-import { buildSupervisorBrief } from "./supervisor"
+import { RunSupervisorManager } from "./runSupervisor"
 import { validateForm } from "./forms"
 import type { CanvasControl, SessionLauncher, SpawnSessionOpts } from "./tinstar"
 import { SpawnSessionError } from "./tinstar"
@@ -59,6 +60,11 @@ function loggingLauncher(inner: SessionLauncher): SessionLauncher {
     async deleteSession(name: string) {
       logLine("-", `session deleting name=${name}`)
       await inner.deleteSession(name)
+    },
+    async enterPrompt(name: string, text: string) {
+      // No per-delivery log line — doorbells/heartbeats are frequent and the
+      // run manager logs the interesting outcomes (drops, retro) itself.
+      return inner.enterPrompt(name, text)
     },
   }
 }
@@ -164,6 +170,11 @@ export interface ChartDef {
   // time so a hot-reload (3a) re-lints. Separate top-level key — NOT folded into
   // nodes/edges — so the canvas (2b) and other /def consumers are undisturbed.
   lint: LintWarning[]
+  // Supervised-runs config, surfaced so the UI and operators can see how a
+  // chart is overseen. `brief` is a PRESENCE FLAG only — the text is omitted,
+  // matching the hook `run` redaction above (free-text a chart owner may load
+  // with operational specifics; /def is tailnet-reachable).
+  supervisor?: { brief: true; events: HookEvent[]; heartbeat: string; improve: "propose" | "auto" | "off" }
 }
 
 // Live status of one collection member, composed for the index card. A member
@@ -210,6 +221,10 @@ function redactSecrets(value: unknown, underHeaders = false): unknown {
   return value
 }
 
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex")
+}
+
 function findStart(chart: Chart): string {
   const source = chart.nodes.find((n) => n.type === "source")
   if (source) return source.id
@@ -237,7 +252,10 @@ export class Daemon {
   private collectionRegistry = new Map<string, { collection: Collection; file: string }>()
   private collectionStore?: CollectionStore
   private scheduler!: Scheduler
-  private supervisors = new Map<string, string>() // chart -> supervisor session name
+  // Per-run background supervisor lifecycle (spawn on 0→1, doorbells,
+  // heartbeat, retro-at-drain, reaper). Constructed in start() once the
+  // launcher is wrapped; buildRuntime feeds it onChange/onHookEvent taps.
+  private runManager!: RunSupervisorManager
   private agentSpaceId?: string
   // Charts that failed to parse/install at boot. Boot SKIPS a bad chart and
   // records it here rather than crashing the whole daemon (a single malformed
@@ -269,6 +287,31 @@ export class Daemon {
       logLine(chart, `trigger fire failed: ${errMsg(err)}`),
     )
     this.launcher = this.opts.launcher ? loggingLauncher(this.opts.launcher) : undefined
+    this.runManager = new RunSupervisorManager({
+      launcher: this.launcher,
+      clock: this.opts.clock ?? realClock,
+      // baseUrl (loopback), NOT publicUrl: the supervisor session's curl
+      // commands run on the daemon's own host (Tinstar spawns tmux locally), and
+      // its report/proposal writes are loopback-gated (writeGate). publicUrl is
+      // for the widget/browser surface — a tailnet WHOACHART_PUBLIC_URL there
+      // would source the agent's writes from the tailnet IP and 403 them. The
+      // agent-node signal URL already uses baseUrl for the same reason. (A
+      // genuinely remote-Tinstar split would need a write-scoped token seam —
+      // the residual writeGate already reserves for it.)
+      apiBase: this.baseUrl,
+      // Lazy: agentSpaceId resolves later in start(), before any chart loads.
+      spaceId: () => this.agentSpaceId,
+      tinstarBase: process.env.TINSTAR_URL,
+      log: logLine,
+      // Boot-sweep source: session names known to Tinstar. getState is an
+      // OPTIONAL CanvasControl capability — fakes without it skip the sweep.
+      listSessions: async () => {
+        const state = (await this.opts.client.getState?.()) ?? null
+        if (!state) return null
+        const sessions = (state as { sessions?: Array<{ name?: unknown }> }).sessions ?? []
+        return sessions.map((s) => s?.name).filter((n): n is string => typeof n === "string")
+      },
+    })
     // Global registration is schema-only (for chart parsing/config validation);
     // the wired agent node is instance-scoped so this daemon's launcher/baseUrl
     // never leak to another Daemon in the same process via the module-global map.
@@ -277,6 +320,7 @@ export class Daemon {
       spawnSession: async () => { throw new Error("no session launcher configured (agent nodes need one)") },
       stopSession: async () => {},
       deleteSession: async () => {},
+      enterPrompt: async () => false,
     }
     this.nodeTypes = new Map<string, NodeType>([
       ["agent", makeAgentNode(launcher, (m) => `${this.baseUrl}/api/charts/${m.chart}/marbles/${m.id}/signal`)],
@@ -295,13 +339,10 @@ export class Daemon {
         // same space; process-global because runShell reads from process.env.
         process.env.WHOACHART_TINSTAR_SPACE = this.spaceId
         logLine("daemon", `confining widgets to space "${this.opts.space}" (${this.spaceId})`)
-        const teardownAndExit = (sig: string): void => {
-          logLine("daemon", `${sig} — removing ${this.createdWidgets.length} widget(s) from space`)
-          for (const name of [...this.supervisors.keys()]) this.stopSupervisor(name)
-          void this.teardownWidgets().finally(() => process.exit(0))
-        }
-        process.once("SIGTERM", () => teardownAndExit("SIGTERM"))
-        process.once("SIGINT", () => teardownAndExit("SIGINT"))
+        // Signal teardown is NOT registered here — main.ts owns the single
+        // always-installed handler and calls shutdown() (which tears down these
+        // widgets too). Registering a second handler here regressed the
+        // space-resolution-FAILED path to zero handlers.
       } else {
         // Clear any stale value (e.g. a prior daemon in this process) so the
         // fallback path can't leak another run's space id to shell nodes.
@@ -345,6 +386,26 @@ export class Daemon {
         await this.bootLoadCollection(name, file)
       }
     }
+    // Sweep run-supervisor sessions stranded by a prior daemon life (crash
+    // between drain and reaper — timers died with the process, and background
+    // sessions are invisible, so nothing else ever collects them). Best-effort,
+    // off the boot critical path.
+    void this.runManager.sweepStale().catch(() => {})
+  }
+
+  // Shutdown seam for the production entry (main.ts registers ONE SIGTERM/SIGINT
+  // handler around this) and for tests: stop every run supervisor session AND
+  // tear down any space-confined widgets. Registering signal handlers HERE would
+  // leak listeners across the many Daemons a test process boots, so the caller
+  // owns signal wiring — a single owner, always installed, disposes both.
+  // teardownWidgets no-ops when no widgets were created (unset space).
+  shutdown(): Promise<void> {
+    return Promise.allSettled([this.runManager.disposeAll(), this.teardownWidgets()]).then(() => {})
+  }
+
+  // Narrower seam kept for tests that only exercise run-supervisor disposal.
+  disposeRunSupervisors(): Promise<void> {
+    return this.runManager.disposeAll()
   }
 
   // Parse + register one collection manifest at boot, isolating failure: a bad
@@ -387,16 +448,40 @@ export class Daemon {
       store,
       concurrency: this.opts.concurrency,
       nodeTypes: this.nodeTypes,
-      onChange: (m) => view.apply(m),
+      onChange: (m) => {
+        view.apply(m)
+        // Run-supervisor status tap. onChange (not onEvent) because submit()
+        // fires no event — 0→1 detection needs the persist stream. Guarded:
+        // persist() calls this on the marble critical path, and a throw from
+        // supervisor BOOKKEEPING would ride step()'s catch and mark a real
+        // marble failed (same rule as the onHookEvent guard in fireHooks).
+        try {
+          this.runManager.onChange(chart.name, m)
+        } catch (err) {
+          logLine(chart.name, `run-supervisor onChange tap failed: ${String(err).split("\n")[0]}`)
+        }
+      },
       onEvent: (e) => {
         logLine(chart.name, fmtEvent(e))
         // Lifecycle events join the per-node feed so even no-stdout nodes
         // (human/agent/end) show a meaningful timeline in the inspector.
         logs.append({ marble: e.marble, node: eventNode(e), stream: "event", line: fmtEvent(e), ts: now() })
       },
+      // Wired ONLY for supervised charts: the engine observer structuredClones
+      // the marble on every hook-vocabulary event BEFORE any filtering, so an
+      // unsupervised chart would pay the clone for nothing. A supervisor added
+      // by hot-reload still attaches — updateChart rebuilds the runtime.
+      onHookEvent: chart.supervisor
+        ? (event, marble, node) => this.runManager.onHookEvent(chart.name, event, marble, node)
+        : undefined,
       onLog: (x) => logs.append({ ...x, ts: now() }),
     })
-    view.seed(await store.all())
+    const marbles = await store.all()
+    view.seed(marbles)
+    // Seed the run manager BEFORE resume(): resumed marbles stream onChange
+    // immediately, and an unseeded tally would double-count the first
+    // transition (double-spawn) or corrupt the drain arithmetic.
+    this.runManager.attach(chart, marbles)
     await engine.resume()
     return { chart, engine, store, view, logs, layout: layoutChart(chart), start: findStart(chart), file }
   }
@@ -406,88 +491,7 @@ export class Daemon {
     this.runtimes.set(chart.name, rt)
     this.ensureWidgetLoop(chart)
     this.armTriggers(chart)
-    this.ensureSupervisor(chart)
     return rt
-  }
-
-  // Keep one long-lived supervisor session per chart that has a `supervisor:`
-  // block. Tolerates Tinstar being down: logs and retries on a timer, never
-  // crashes the daemon (mirrors ensureWidgetLoop). No-op without a launcher.
-  private ensureSupervisor(chart: Chart, retryMs = 15_000): void {
-    if (!chart.supervisor || !this.launcher) return
-    if (this.supervisors.has(chart.name)) return
-    const sessionName = `wc-sup-${chart.name}`.toLowerCase().replace(/[^a-z0-9-]/g, "-")
-    const sup = chart.supervisor
-    // Guards a one-shot recovery: on the first 409 (name already taken) we clear
-    // the stale session and respawn immediately. If a subsequent attempt still
-    // conflicts, we fall back to the timer instead of a delete↔spawn hot loop.
-    let staleCleared = false
-    const attempt = (): void => {
-      // Bail if the chart was deleted/replaced while a retry was pending, or a
-      // prior attempt already landed the session.
-      if (!this.runtimes.has(chart.name) || this.supervisors.has(chart.name)) return
-      this.launcher!.spawnSession({
-        name: sessionName,
-        // publicUrl (not baseUrl): the brief embeds control-API curl commands the
-        // spawned session must actually reach; baseUrl is always loopback, while
-        // publicUrl honors WHOACHART_PUBLIC_URL for remote/tailnet deployments
-        // (same reason ensureWidgetLoop uses publicUrl).
-        prompt: buildSupervisorBrief(chart, this.publicUrl),
-        project: sup.project,
-        cliTemplate: sup.cli_template,
-        spaceId: this.agentSpaceId,
-        focus: false, // a background overseer must not yank the user's viewport
-      }).then(
-        () => {
-          // The chart may have been deleted while spawn was in flight; its
-          // stopSupervisor ran before this session existed. Tear down the
-          // late-landing session instead of leaking it.
-          if (!this.runtimes.has(chart.name)) {
-            void this.launcher!.stopSession(sessionName).catch(() => {})
-            logLine(chart.name, `supervisor spawned after delete — stopping orphan ${sessionName}`)
-            return
-          }
-          this.supervisors.set(chart.name, sessionName); logLine(chart.name, `supervisor spawned name=${sessionName}`)
-        },
-        (err) => {
-          // A 409 means a prior supervisor session for this chart — gone stale
-          // after a daemon restart but still holding the name in Tinstar — blocks
-          // the create-only spawn. Without intervention this 409s on every retry
-          // and the supervisor never comes back. Clear the stale record once (the
-          // documented DELETE /api/sessions/<name> workaround) and respawn at once.
-          // Other failures (Tinstar down) are transient, so just retry on the timer.
-          const conflict = err instanceof SpawnSessionError && err.status === 409
-          if (conflict && !staleCleared) {
-            staleCleared = true
-            logLine(chart.name, `supervisor name ${sessionName} held by a stale session — clearing and respawning`)
-            this.launcher!.deleteSession(sessionName).then(
-              () => attempt(),
-              (delErr) => {
-                logLine(chart.name, `supervisor stale-session clear failed (${String(delErr).split("\n")[0]}); retrying in ${retryMs / 1000}s`)
-                const t = setTimeout(attempt, retryMs)
-                ;(t as unknown as { unref?: () => void }).unref?.()
-              },
-            )
-            return
-          }
-          logLine(chart.name, `supervisor spawn failed (${String(err).split("\n")[0]}); retrying in ${retryMs / 1000}s`)
-          const t = setTimeout(attempt, retryMs)
-          ;(t as unknown as { unref?: () => void }).unref?.()
-        },
-      )
-    }
-    attempt()
-  }
-
-  // Stop a chart's supervisor session (delete path). Fire-and-forget; a rejecting
-  // launcher must not surface as an unhandled rejection.
-  private stopSupervisor(name: string): void {
-    const session = this.supervisors.get(name)
-    if (!session || !this.launcher) return
-    this.supervisors.delete(name)
-    void this.launcher.stopSession(session).catch((err) =>
-      logLine(name, `supervisor stop failed for ${session}: ${String(err).split("\n")[0]}`),
-    )
   }
 
   // (Re)arm a chart's time-based triggers. Idempotent: arm() disarms first, so
@@ -674,7 +678,20 @@ export class Daemon {
     yamlText: string,
     opts: { forceFail?: boolean } = {},
   ): Promise<{ name: string; warnings: LintWarning[] }> {
-    return this.mutate(async () => {
+    return this.mutate(() => this.updateChartLocked(name, yamlText, opts))
+  }
+
+  // The update body WITHOUT the mutex. mutate() is a NON-reentrant global
+  // promise-chain lock, so any caller that needs update-plus-more under ONE
+  // acquisition (applyProposal: backup → swap → sidecar-delete, atomically)
+  // must compose against this helper — wrapping updateChart inside another
+  // mutate() deadlocks the daemon. Callers own the lock.
+  private async updateChartLocked(
+    name: string,
+    yamlText: string,
+    opts: { forceFail?: boolean } = {},
+  ): Promise<{ name: string; warnings: LintWarning[] }> {
+    {
       const existing = this.runtimes.get(name)
       if (!existing) throw new ChartError(`unknown chart: ${name}`, 404)
       const chart = parseChart(yamlText)
@@ -732,7 +749,7 @@ export class Daemon {
         `reloaded (preserved=${live.length - conflicts.length}${conflicts.length ? ` force-failed=${conflicts.length}` : ""})`,
       )
       return { name, warnings: lint.warnings }
-    })
+    }
   }
 
   // Remove a chart and stop its engine. Refuses (409) when live marbles exist
@@ -759,13 +776,215 @@ export class Daemon {
       }
       this.runtimes.delete(name)
       this.scheduler.disarm(name)
-      this.stopSupervisor(name)
+      // Fire-and-forget: dispose stops the run-supervisor session best-effort
+      // and clears its timers; a rejecting launcher never blocks the delete.
+      void this.runManager.dispose(name)
       await unlink(rt.file).catch((err) => {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
       })
       if (opts.purge) await rt.store.purge() // else leave run-state on disk for audit
+      // Run reports follow the marble-store audit convention: kept by default,
+      // wiped with purge. A pending proposal is PENDING STATE, not audit data —
+      // meaningless without its chart, so it always goes.
+      if (opts.purge) await rm(this.reportsDir(name), { recursive: true, force: true }).catch(() => {})
+      await unlink(this.proposalPath(name)).catch(() => {})
       logLine(name, `deleted (force=${!!opts.force} purge=${!!opts.purge})`)
       return { name, purged: !!opts.purge }
+    })
+  }
+
+  // --- run reports + improvement proposals (supervised runs) ---
+
+  // Like rt() but HTTP-shaped: unknown chart → 404 (rt()'s bare Error maps to a
+  // generic 400 in the control API's catch).
+  private rt404(name: string): ChartRuntime {
+    const rt = this.runtimes.get(name)
+    if (!rt) throw new ChartError(`unknown chart: ${name}`, 404)
+    return rt
+  }
+
+  // Sidecars anchor in the daemon-writable chart store dir (falling back to the
+  // marble store dir when no chart store is configured) — NEVER "next to the
+  // chart file": boot-listed charts can live in read-only places like examples/.
+  // A `<chart>.reports/` DIRECTORY and a `.json` sidecar both fail
+  // ChartStore.listNames()'s *.ya?ml filter, so neither can be loaded as a chart.
+  private sidecarBase(): string {
+    return this.opts.chartsDir ?? this.opts.storeDir
+  }
+  private reportsDir(name: string): string {
+    return join(this.sidecarBase(), `${name}.reports`)
+  }
+  private proposalPath(name: string): string {
+    return join(this.sidecarBase(), `${name}.proposal.json`)
+  }
+
+  // runId is CLIENT-SUPPLIED and spliced into filesystem paths — the exact
+  // traversal assertSafeChartName exists to block for chart names. Validated on
+  // every read AND write path before any fs op.
+  private static RUN_ID = /^[a-z0-9-]+$/
+  private assertSafeRunId(runId: unknown): string {
+    if (typeof runId !== "string" || !runId || !Daemon.RUN_ID.test(runId)) {
+      throw new ChartError(`invalid runId (expected [a-z0-9-]+): ${JSON.stringify(runId)}`, 400)
+    }
+    return runId
+  }
+
+  // Reports can carry a whole run's narrative but must not become a disk-fill
+  // vector for a misbehaving agent.
+  private static REPORT_MAX_BYTES = 512 * 1024
+
+  async saveReport(name: string, runId: unknown, markdown: unknown): Promise<{ runId: string }> {
+    this.rt404(name) // 404 for unknown charts before any fs work
+    const id = this.assertSafeRunId(runId)
+    if (typeof markdown !== "string" || !markdown) throw new ChartError("expected { runId, markdown }", 400)
+    if (Buffer.byteLength(markdown, "utf8") > Daemon.REPORT_MAX_BYTES) {
+      throw new ChartError(`report too large (max ${Daemon.REPORT_MAX_BYTES} bytes)`, 400)
+    }
+    const dir = this.reportsDir(name)
+    await mkdir(dir, { recursive: true })
+    await atomicWrite(join(dir, `run-${id}.md`), markdown)
+    logLine(name, `run report stored run=${id} (${Buffer.byteLength(markdown, "utf8")} bytes)`)
+    return { runId: id }
+  }
+
+  async listReports(name: string): Promise<{ runId: string; mtime: string }[]> {
+    this.rt404(name)
+    const dir = this.reportsDir(name)
+    const entries = await readdir(dir).catch(() => [] as string[]) // no dir yet = no reports
+    const out: { runId: string; mtime: string }[] = []
+    for (const f of entries) {
+      const m = /^run-([a-z0-9-]+)\.md$/.exec(f)
+      if (!m) continue
+      const s = await stat(join(dir, f)).catch(() => null)
+      if (s) out.push({ runId: m[1], mtime: s.mtime.toISOString() })
+    }
+    // Newest first — the UI shows the tail of a long history.
+    return out.sort((a, b) => (a.mtime < b.mtime ? 1 : -1))
+  }
+
+  async getReport(name: string, runId: unknown): Promise<{ runId: string; markdown: string }> {
+    this.rt404(name)
+    const id = this.assertSafeRunId(runId)
+    const md = await readFile(join(this.reportsDir(name), `run-${id}.md`), "utf8").catch(() => null)
+    if (md === null) throw new ChartError(`no report for run ${id}`, 404)
+    return { runId: id, markdown: md }
+  }
+
+  // One pending proposal per chart: full replacement YAML + rationale, hash-
+  // pinned to the chart content it was authored against so apply can refuse
+  // stale ones instead of silently reverting later manual edits.
+  async saveProposal(
+    name: string,
+    body: { yaml?: unknown; rationale?: unknown; runId?: unknown },
+  ): Promise<{ warnings: LintWarning[] }> {
+    const rt = this.rt404(name)
+    if (typeof body.yaml !== "string" || !body.yaml) throw new ChartError("expected { yaml, rationale, runId }", 400)
+    // Same disk-fill guard as reports — the writer is the same agent.
+    if (Buffer.byteLength(body.yaml, "utf8") > Daemon.REPORT_MAX_BYTES) {
+      throw new ChartError(`proposal too large (max ${Daemon.REPORT_MAX_BYTES} bytes)`, 400)
+    }
+    const rationale = typeof body.rationale === "string" ? body.rationale : ""
+    const runId = body.runId === undefined ? undefined : this.assertSafeRunId(body.runId)
+    // Validate at POST time — an invalid proposal is rejected with the parse
+    // error so the agent can fix and resubmit; it is never stored.
+    const proposed = parseChart(body.yaml)
+    if (proposed.name !== name) {
+      throw new ChartError(`proposal chart name ${JSON.stringify(proposed.name)} does not match ${JSON.stringify(name)}`, 400)
+    }
+    const lint = lintChart(proposed)
+    const current = await readFile(rt.file, "utf8")
+    const record = {
+      yaml: body.yaml,
+      rationale,
+      runId,
+      createdAt: now(),
+      // Staleness pin: sha256 of the chart file content at authoring time.
+      baseHash: sha256(current),
+    }
+    await atomicWrite(this.proposalPath(name), JSON.stringify(record, null, 2))
+    logLine(name, `improvement proposal stored${runId ? ` run=${runId}` : ""}`)
+    return { warnings: lint.warnings }
+  }
+
+  async getProposal(name: string): Promise<Record<string, unknown>> {
+    this.rt404(name)
+    const raw = await readFile(this.proposalPath(name), "utf8").catch(() => null)
+    if (raw === null) throw new ChartError(`no pending proposal for ${name}`, 404)
+    return this.parseProposal(name, raw)
+  }
+
+  // Parse a proposal sidecar with a clear error on corruption (a truncated
+  // write, a hand-edit) instead of a raw SyntaxError → opaque 400.
+  private parseProposal(name: string, raw: string): Record<string, unknown> {
+    try {
+      return JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      throw new ChartError(`pending proposal for ${name} is corrupt (unparseable JSON) — dismiss it`, 500)
+    }
+  }
+
+  async dismissProposal(name: string): Promise<{ dismissed: true }> {
+    this.rt404(name)
+    const err = await unlink(this.proposalPath(name)).then(
+      () => null,
+      (e) => e as NodeJS.ErrnoException,
+    )
+    if (err) {
+      if (err.code === "ENOENT") throw new ChartError(`no pending proposal for ${name}`, 404)
+      throw err
+    }
+    logLine(name, `improvement proposal dismissed`)
+    return { dismissed: true }
+  }
+
+  // Apply the pending proposal: ONE mutate() acquisition covers the live-marble
+  // refusal, the staleness check, the backup, the swap, and the sidecar delete —
+  // so the .bak provably matches what was replaced and no concurrent PUT can
+  // interleave. Refuses while ANY marble is live: "no mid-run chart edits" is a
+  // hard boundary for this seam (stricter than updateChart's dropped-node
+  // check), so an auto-mode agent colliding with the next run backs off to a
+  // pending proposal instead of hot-swapping code under live work.
+  async applyProposal(name: string): Promise<{ name: string; warnings: LintWarning[]; backup: string }> {
+    return this.mutate(async () => {
+      const rt = this.runtimes.get(name)
+      if (!rt) throw new ChartError(`unknown chart: ${name}`, 404)
+      const raw = await readFile(this.proposalPath(name), "utf8").catch(() => null)
+      if (raw === null) throw new ChartError(`no pending proposal for ${name}`, 404)
+      const prop = this.parseProposal(name, raw) as { yaml: string; baseHash?: string; createdAt?: string }
+      const live = (await rt.store.all()).filter(isLive)
+      if (live.length) {
+        throw new ChartError("proposal apply refused: chart has live marbles", 409, {
+          conflict: "live_marbles",
+          marbles: live.map((m) => ({ id: m.id, node: m.node, status: m.status })),
+        })
+      }
+      const current = await readFile(rt.file, "utf8")
+      if (prop.baseHash && sha256(current) !== prop.baseHash) {
+        throw new ChartError("proposal is stale: the chart changed after it was authored", 409, {
+          conflict: "proposal_stale",
+        })
+      }
+      // Backup BEFORE the swap, same target resolution as the swap itself (a
+      // symlinked chart backs up next to the real file). `.bak` fails the
+      // store's *.ya?ml filter, so it can never be loaded as a chart.
+      const target = await writeTarget(rt.file)
+      const backup = `${target}.${Date.now()}.bak`
+      await atomicWrite(backup, current)
+      const res = await this.updateChartLocked(name, prop.yaml)
+      // Unlink only the proposal we actually applied: saveProposal takes no
+      // mutex, so a NEW proposal POSTed during this (slow: quiesce + rebuild)
+      // apply may have overwritten the sidecar — deleting it unseen would
+      // silently discard work its author got a 201 for.
+      const after = await readFile(this.proposalPath(name), "utf8").catch(() => null)
+      if (after !== null) {
+        // A corrupt sidecar here (concurrent truncated write) → leave it pending
+        // rather than unlink blindly; the apply itself already succeeded.
+        const cur = (() => { try { return JSON.parse(after) as { createdAt?: string } } catch { return null } })()
+        if (cur && cur.createdAt === prop.createdAt) await unlink(this.proposalPath(name)).catch(() => {})
+        else logLine(name, `a newer or unparseable proposal arrived during apply — left pending`)
+      }
+      logLine(name, `improvement proposal applied (backup ${basename(backup)})`)
+      return { name, warnings: res.warnings, backup: basename(backup) }
     })
   }
 
@@ -811,6 +1030,15 @@ export class Daemon {
       hooks: rt.chart.hooks?.map((h) => ({ on: h.on, node: h.node, edge: h.edge, timeout: h.timeout })),
       // Re-linted per request: the live chart may have been hot-reloaded since boot.
       lint: lintChart(rt.chart).warnings,
+      // Presence flag + config only — never the brief text (see ChartDef.supervisor).
+      supervisor: rt.chart.supervisor
+        ? {
+            brief: true,
+            events: rt.chart.supervisor.events,
+            heartbeat: rt.chart.supervisor.heartbeat,
+            improve: rt.chart.supervisor.improve,
+          }
+        : undefined,
     }
   }
 

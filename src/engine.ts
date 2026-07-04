@@ -26,6 +26,18 @@ export interface EngineOpts {
   // the activity runs. Lifecycle events stay on onEvent; the daemon merges both
   // into the inspector's log feed.
   onLog?: (e: { marble: string; node: string; stream: ActivityStream; line: string }) => void
+  // Observer on the HOOK-event vocabulary (all seven names, including start/
+  // leave which have no EngineEvent). Fired at the same call sites as hook
+  // dispatch but independent of the chart's hooks: block — the run supervisor's
+  // doorbells hang here. Receives a SNAPSHOT of the marble (same clone
+  // discipline as fireHooks); a throwing observer is swallowed, never failing
+  // the marble.
+  onHookEvent?: (
+    event: HookEvent,
+    marble: Marble,
+    node: ChartNode,
+    extra?: { edge?: { name?: string; from: string; to: string }; outcome?: string },
+  ) => void
   // Instance-scoped node-type overrides, resolved before the global registry.
   // The daemon passes its wired `agent` node here so per-daemon launcher/baseUrl
   // wiring never leaks through the module-global registry to another daemon.
@@ -219,6 +231,19 @@ export class Engine {
     node: ChartNode,
     extra?: { edge?: { name?: string; from: string; to: string }; outcome?: string },
   ): void {
+    // The onHookEvent observer fires FIRST and unconditionally (no hooks: block
+    // required) — fireHooks early-returns below when no hooks match, so the
+    // observer cannot share the hook path's snapshot. It takes its own guarded
+    // clone under the same rules: one call site is step()'s own catch block, so
+    // neither a non-cloneable context nor a throwing observer may escape here —
+    // either would strand the marble for a purely observational side-effect.
+    if (this.opts.onHookEvent) {
+      try {
+        this.opts.onHookEvent(event, structuredClone(m), node, extra)
+      } catch (err) {
+        console.error(`[whoachart] onHookEvent on:${event} (chart ${this.opts.chart.name}, marble ${m.id}) threw: ${err}`)
+      }
+    }
     const hooks = this.opts.chart.hooks
     if (!hooks?.length) return
     const matching = hooks.filter(

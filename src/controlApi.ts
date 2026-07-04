@@ -58,6 +58,13 @@ export interface ControlApiOpts {
 //   POST /api/charts/:name/marbles/:id/signal       (resume a blocked marble)
 //   POST /api/charts/:name/marbles/:id/retry        (re-run a failed marble)
 //   POST /api/charts/:name/marbles/:id/focus-session (pan Tinstar canvas)
+//   POST /api/charts/:name/reports         { runId, markdown } (run report, supervised runs)
+//   GET  /api/charts/:name/reports          (list run reports)
+//   GET  /api/charts/:name/reports/:runId   (one report's markdown)
+//   POST   /api/charts/:name/proposal       { yaml, rationale, runId } (validated at POST)
+//   GET    /api/charts/:name/proposal       (pending proposal; loopback-only — raw chart YAML)
+//   DELETE /api/charts/:name/proposal       (dismiss)
+//   POST   /api/charts/:name/proposal/apply (backup + hot-reload the pending proposal)
 // All responses send permissive CORS so the Tinstar-served canvas page can poll.
 export function createControlApi(daemon: Daemon, port: number, opts: ControlApiOpts = {}) {
   const json = (data: unknown, status = 200) =>
@@ -212,6 +219,53 @@ export function createControlApi(daemon: Daemon, port: number, opts: ControlApiO
 
         if (p[0] === "api" && p[1] === "charts" && p[2] && p[3] === "state" && req.method === "GET") {
           return json(daemon.snapshot(p[2]))
+        }
+
+        // Run reports (supervised runs). One plural noun for all verbs, same as
+        // /marbles. Writes are loopback-only like every other chart-adjacent
+        // write; reads ride the base trust gate.
+        if (p[0] === "api" && p[1] === "charts" && p[2] && p[3] === "reports") {
+          if (req.method === "POST" && !p[4]) {
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            const body = (await req.json().catch(() => ({}))) as any
+            return json(await daemon.saveReport(p[2], body.runId, body.markdown), 201)
+          }
+          if (req.method === "GET") {
+            if (p[4]) return json(await daemon.getReport(p[2], p[4]))
+            return json({ reports: await daemon.listReports(p[2]) })
+          }
+        }
+
+        // Improvement proposal (supervised runs): one pending per chart.
+        // POST validates through parseChart+lintChart BEFORE storing; apply is
+        // the single guarded seam the UI Apply button and auto-mode share.
+        if (p[0] === "api" && p[1] === "charts" && p[2] && p[3] === "proposal") {
+          if (req.method === "POST" && p[4] === "apply" && !p[5]) {
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            return json(await daemon.applyProposal(p[2]))
+          }
+          if (req.method === "POST" && !p[4]) {
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            const body = (await req.json().catch(() => ({}))) as any
+            return json(await daemon.saveProposal(p[2], body), 201)
+          }
+          if (req.method === "GET" && !p[4]) {
+            // Loopback-only DESPITE being a read: the stored proposal is a full
+            // chart YAML that can carry hook `run` commands and secret-bearing
+            // node config verbatim — exactly what /def redacts away from the
+            // tailnet. Raw chart definitions never leave loopback.
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            return json(await daemon.getProposal(p[2]))
+          }
+          if (req.method === "DELETE" && !p[4]) {
+            const blocked = writeGate(addr)
+            if (blocked) return blocked
+            return json(await daemon.dismissProposal(p[2]))
+          }
         }
 
         // Live-output delta for one node (inspector live feed). since defaults to

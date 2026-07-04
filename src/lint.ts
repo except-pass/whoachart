@@ -132,6 +132,44 @@ export function lintChart(chart: Chart): LintResult {
     }
   }
 
+  // Supervisor heartbeat backstop: doorbell delivery is lossy by design (a
+  // prompt racing the CLI's boot vanishes with an OK status), and the heartbeat
+  // is the only mechanism that re-surfaces a dropped doorbell. Turning it off on
+  // a chart that expects doorbells (agent gates or a non-empty events filter)
+  // means one dropped blocked-doorbell wedges the run until a human notices —
+  // the exact failure supervision exists to prevent. Advisory: the author may
+  // have an external nudge; we warn, never block.
+  if (chart.supervisor?.heartbeat === "off") {
+    const agentGates = chart.nodes.filter((n) => n.decider === "agent").map((n) => n.id)
+    // `?? []`: lintChart must never throw (see the header) — a standalone caller
+    // (CLI lint, UI preview) may hand us a hand-built chart that skipped the zod
+    // defaults, so `events` can be undefined here.
+    const events = chart.supervisor.events ?? []
+    if (agentGates.length > 0 || events.length > 0) {
+      push({
+        level: "warn",
+        code: "heartbeat-off-no-backstop",
+        node: agentGates[0],
+        message: `supervisor heartbeat is off but the chart expects doorbells (${agentGates.length ? `agent gate${agentGates.length > 1 ? "s" : ""} ${agentGates.join(", ")}` : `events: ${events.join(", ")}`}) — a dropped doorbell has no re-surface mechanism`,
+      })
+    }
+  }
+
+  // Improve loop with no project: the agent authors chart-YAML proposals, but
+  // the control API deliberately never serves raw chart YAML (secrets) — so
+  // without a project directory the agent can't read the current chart to
+  // improve it faithfully, only /def's redacted topology. Advisory nudge.
+  // `?? "off"`: same never-throw defensiveness as events above — a hand-built
+  // chart skips zod's `improve` default, and an undefined improve is off, not on
+  // (else the warning reads `improve is "undefined"`).
+  if (chart.supervisor && ["propose", "auto"].includes(chart.supervisor.improve ?? "off") && !chart.supervisor.project) {
+    push({
+      level: "warn",
+      code: "improve-without-project",
+      message: `supervisor improve is "${chart.supervisor.improve}" but no project is set — the agent can't read the chart's source to author a faithful proposal; set supervisor.project to the chart's repo`,
+    })
+  }
+
   return { errors: [], warnings }
 }
 

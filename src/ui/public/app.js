@@ -7,6 +7,8 @@ import { showMarble, selectedMarble, clearDrawer, deselectMarble } from "./drawe
 import { showNode, selectedNode, clearNodeDrawer } from "./nodeDrawer.js"
 import { mountMarbleSearch } from "./marbleSearch.js"
 import { mountLintPanel } from "./lintPanel.js"
+import { mountReportsPanel } from "./reportsPanel.js"
+import { mountProposalBanner } from "./proposalBanner.js"
 import { initLegend } from "./legend.js"
 import { initViewport } from "./viewport.js"
 
@@ -556,6 +558,8 @@ async function boot() {
   drawStatic()
   mountMarbleSearch({ chart: CHART, openMarble: openDrawer }) // marble history search (roadmap 3c)
   mountLintPanel(DEF, { onNodeClick: openNodeDrawer }) // advisory static-analysis panel; click-through opens the node inspector
+  mountReportsPanel({ api }) // supervised runs: per-run retro reports, self-polling
+  mountProposalBanner({ api }) // supervised runs: pending chart-improvement proposal, Apply/Dismiss
   // 2b overlays: shape legend + zoom/pan/minimap. Both inject their own DOM and
   // styles into #canvas and drive the existing svg viewBox — no shell changes.
   initLegend($("canvas"), DEF)

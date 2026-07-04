@@ -79,7 +79,14 @@ edges:
   - { from: scan, to: gate }
   - { from: gate, to: done, name: ok }
 `)
-  expect(c.supervisor).toEqual({ brief: "watch it", project: "whoachart" })
+  // defaults for events/heartbeat/improve are applied by the schema
+  expect(c.supervisor).toEqual({
+    brief: "watch it",
+    project: "whoachart",
+    events: ["blocked", "failed"],
+    heartbeat: "10m",
+    improve: "propose",
+  })
   expect(c.nodes.find((n) => n.id === "gate")?.decider).toBe("agent")
 })
 

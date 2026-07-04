@@ -203,16 +203,46 @@ was down are not replayed. Webhooks are **tailnet-internal** (loopback + Tailsca
 peers), so no extra auth; bridging public services (GitHub/Jira cloud) needs a
 separate relay.
 
-**Supervisor** — an optional long-lived agent that oversees a chart's runs. It
-resolves only gates marked `decider: agent` and never touches `decider: human`
-gates. Set `WHOACHART_AGENT_SPACE` to confine supervisor sessions to a Tinstar space.
+### Supervised runs
+
+The `supervisor:` block turns a chart into an **AI-supervised automation**: a
+trigger kicks off a run, a hidden agent session oversees it end-to-end, exceptions
+surface to a human, and the agent proposes improvements to the chart itself.
+
+For each **run** (the chart going from idle to having live marbles, until they
+drain), the daemon spawns one background Tinstar session. It gets **doorbell**
+prompts on decision/exception events plus a periodic **heartbeat** nudge; it may
+resolve only gates marked `decider: agent` (never `decider: human`); routine
+exceptions land as marble annotations, and for urgent ones the agent flips its
+own session visible so it appears in your Tinstar inbox. When the run drains the
+agent writes a **run report** (the reports panel in the chart UI) and, per
+`improve`, files a chart-improvement **proposal** — surfaced as a banner with
+Apply/Dismiss — then exits. Set `WHOACHART_AGENT_SPACE` to confine these
+sessions to a Tinstar space; `TINSTAR_URL` tells the daemon where Tinstar lives.
 
 ```yaml
 supervisor:
   brief: "Resolve routing gates; leave approvals to a human."
+  events: [blocked, failed]   # doorbell filter (default); enter/traverse etc. cost one agent turn EACH
+  heartbeat: 10m              # periodic nudge while the run is live; "off" disables
+  improve: propose            # propose (default) | auto | off
 nodes:
   - { id: route, type: human, decider: agent, config: {} }
 ```
+
+Cautions. **`heartbeat: off`** removes the backstop that re-surfaces a
+dropped doorbell — a wedged gate can then sit unnoticed (lint warns about this
+combination). **`improve: auto`** lets the agent apply its own proposal with no
+human review; don't enable it on charts that ingest untrusted external content
+(webhook payloads, third-party API responses) — the improving agent reads that
+content, and chart YAML is executable shell. Applies are refused while any
+marble is live and when the chart changed since the proposal was written; the
+prior YAML is always backed up first. **Applying or dismissing a proposal is
+loopback-only** (it installs code, so it rides the same trust gate as chart
+writes) — do it from the daemon's host, not a tailnet browser. Set
+**`supervisor.project`** to the chart's repo so the agent can read the current
+chart to author a faithful improvement (the API never serves raw chart YAML;
+lint warns when `improve` is on without a project).
 
 ---
 

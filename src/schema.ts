@@ -57,15 +57,29 @@ const triggerSchema = z
     }
   })
 
+// Shared by hooks (`on`) and the supervisor doorbell filter (`events`) — one
+// vocabulary, so a name valid in one place is valid in the other.
+const hookEventEnum = z.enum(["start", "enter", "leave", "traverse", "blocked", "failed", "end"])
+
 const supervisorSchema = z.object({
   brief: z.string(),
+  // Doorbell filter: which lifecycle events get pushed to the run's supervisor
+  // session. Defaults to the decision/exception pair; chatty events (enter,
+  // traverse) are allowed but cost one agent turn each.
+  events: z.array(hookEventEnum).default(["blocked", "failed"]),
+  // Nudge cadence while the run is live: "<n>s|m|h" (everyToMs grammar) or
+  // "off". Validated eagerly in parseChart — see the trigger comment below.
+  heartbeat: z.string().default("10m"),
+  // Chart-improvement authority at retro time: propose (default) files a
+  // proposal a human applies; auto lets the agent apply it; off disables.
+  improve: z.enum(["propose", "auto", "off"]).default("propose"),
   cli_template: z.string().optional(),
   project: z.string().optional(),
 })
 
 const hookSchema = z
   .object({
-    on: z.enum(["start", "enter", "leave", "traverse", "blocked", "failed", "end"]),
+    on: hookEventEnum,
     node: z.string().optional(),
     edge: z.string().optional(),
     run: z.string().min(1, "hook run command must be non-empty"),
@@ -117,6 +131,12 @@ export function parseChart(yamlText: string): Chart {
       if (hookIds.has(t.webhook)) throw new Error(`duplicate webhook id: ${t.webhook}`)
       hookIds.add(t.webhook)
     }
+  }
+  // Supervisor heartbeat: validate the interval expression NOW, same rationale
+  // as cron/every above — a bad value must 400 at parse time, never throw
+  // inside the run manager's timer arm after a runtime swap.
+  if (chart.supervisor && chart.supervisor.heartbeat !== "off") {
+    everyToMs(chart.supervisor.heartbeat)
   }
   // validate + normalize each node's typed config block
   for (const n of chart.nodes) {
