@@ -174,6 +174,28 @@ All optional — sensible defaults shown.
 
 ---
 
+## Managing the daemon
+
+The daemon runs detached (it survives the session that launched it) with no
+external supervisor. Manage its lifecycle with the `whoachart daemon` command
+rather than hand-running `bun start` — going through the CLI is what honors the
+pidfile lock that stops two launches from racing for the port.
+
+```bash
+cp .whoachart.env.example .whoachart.env   # first time — edit for your box
+whoachart daemon start      # locked, detached launch; logs to .whoachart/daemon.log
+whoachart daemon status     # running? pid, port, uptime, HEAD vs origin/main, chart count
+whoachart daemon restart    # stop → wait for the port to free → start
+whoachart daemon stop       # SIGTERM (3s grace) → SIGKILL fallback → free the port
+```
+
+`start` reads launch env from `.whoachart.env` (gitignored; see
+`.whoachart.env.example` for every variable). It refuses to launch if that file
+is missing, if the daemon is already running, or if the port is held by a daemon
+it didn't start. The pid is tracked in `.whoachart/daemon.pid`.
+
+---
+
 ## Triggers, registration & supervisors
 
 Charts can be stored anywhere and registered with a running daemon, and can fire

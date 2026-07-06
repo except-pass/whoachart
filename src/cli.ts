@@ -3,6 +3,7 @@ export const DEFAULT_PORT = 5330
 
 export interface CliArgs {
   cmd: string
+  action?: string // sub-action for multi-verb commands (e.g. `daemon <action>`)
   chart?: string
   marble?: string
   context?: Record<string, unknown>
@@ -34,6 +35,7 @@ export function parseArgs(argv: string[]): CliArgs {
   }
   const args: CliArgs = { cmd, port }
 
+  if (cmd === "daemon") args.action = positional[1]
   if (cmd === "submit" || cmd === "marbles") args.chart = positional[1]
   if (cmd === "signal" || cmd === "annotate") { args.chart = positional[1]; args.marble = positional[2] }
   if (flags.has("next")) args.next = flags.get("next")
@@ -59,7 +61,12 @@ export function parseArgs(argv: string[]): CliArgs {
 async function main(argv: string[]): Promise<void> {
   const a = parseArgs(argv)
   const base = `http://localhost:${a.port}`
-  if (a.cmd === "charts") {
+  if (a.cmd === "daemon") {
+    // Lifecycle management of the local daemon PROCESS — not an HTTP call to a
+    // running one. Owns its own exit code (start-failed, etc.).
+    const { runDaemonCommand } = await import("./daemonctl")
+    process.exit(await runDaemonCommand(a.action, a.port))
+  } else if (a.cmd === "charts") {
     const res = await fetch(`${base}/api/charts`)
     console.log(JSON.stringify(await res.json(), null, 2))
   } else if (a.cmd === "reload") {
@@ -109,7 +116,7 @@ async function main(argv: string[]): Promise<void> {
     })
     console.log(JSON.stringify(await res.json(), null, 2))
   } else {
-    console.log("usage: whoachart <charts|reload|collections|collections-reload|submit|marbles|signal|annotate> [...]  (--port N)")
+    console.log("usage: whoachart <daemon|charts|reload|collections|collections-reload|submit|marbles|signal|annotate> [...]  (--port N)\n       whoachart daemon <start|stop|restart|status>")
   }
 }
 
