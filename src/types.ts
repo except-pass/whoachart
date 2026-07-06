@@ -1,3 +1,8 @@
+// Default port the daemon binds / the CLI targets. Lives here (a neutral shared
+// module) rather than in cli.ts so daemonctl.ts can read it without forming an
+// import cycle with cli.ts.
+export const DEFAULT_PORT = 5330
+
 export type NodeKind = string
 
 export interface TrailHop {

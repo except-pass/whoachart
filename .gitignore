@@ -18,6 +18,9 @@ settings.yaml
 
 node_modules/
 .whoachart/
+# Local daemon launch config (machine-specific; copy from .whoachart.env.example).
+# The bare `.env` rule above matches only a file literally named `.env`.
+.whoachart.env
 *.tmp
 
 # Local chart sources (machine-specific symlinks, e.g. charts/srena -> SREna repo)

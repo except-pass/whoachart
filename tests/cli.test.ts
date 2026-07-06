@@ -29,6 +29,27 @@ test("defaults port and reads --port override", () => {
   expect(parseArgs(["charts", "--port", "9999"]).port).toBe(9999)
 })
 
+test("parses daemon command and its sub-action", () => {
+  for (const action of ["start", "stop", "restart", "status"]) {
+    const a = parseArgs(["daemon", action])
+    expect(a.cmd).toBe("daemon")
+    expect(a.action).toBe(action)
+  }
+})
+
+test("daemon with no action leaves action undefined", () => {
+  const a = parseArgs(["daemon"])
+  expect(a.cmd).toBe("daemon")
+  expect(a.action).toBeUndefined()
+})
+
+test("daemon status honors --port override", () => {
+  const a = parseArgs(["daemon", "status", "--port", "5599"])
+  expect(a.cmd).toBe("daemon")
+  expect(a.action).toBe("status")
+  expect(a.port).toBe(5599)
+})
+
 test("rejects a non-numeric or out-of-range --port instead of silently using NaN", () => {
   expect(() => parseArgs(["charts", "--port", "abc"])).toThrow(/invalid --port/)
   expect(() => parseArgs(["charts", "--port", "70000"])).toThrow(/invalid --port/)
