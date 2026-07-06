@@ -15,6 +15,9 @@ import {
   startDaemon,
   stopDaemon,
   statusDaemon,
+  restartDaemon,
+  runDaemonCommand,
+  formatStatus,
 } from "../src/daemonctl"
 
 // A pid that is guaranteed dead: spawn a trivial process, let it exit and be
@@ -74,8 +77,18 @@ test("parseEnvFile splits on the first '=' only", async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-test("parseEnvFile returns empty for an absent file (no throw)", () => {
-  expect(parseEnvFile("/no/such/.whoachart.env")).toEqual({ env: {}, warnings: [] })
+test("parseEnvFile returns empty + exists:false for an absent file (no throw)", () => {
+  expect(parseEnvFile("/no/such/.whoachart.env")).toEqual({ env: {}, warnings: [], exists: false })
+})
+
+test("parseEnvFile reports exists:true even for an empty (present) file", async () => {
+  const dir = await tmp("wc-env-")
+  const f = join(dir, ".whoachart.env")
+  await writeFile(f, "# only comments\n")
+  const r = parseEnvFile(f)
+  expect(r.exists).toBe(true)
+  expect(r.env).toEqual({})
+  await rm(dir, { recursive: true, force: true })
 })
 
 test("parseEnvFile skips malformed lines and reports them as warnings", async () => {
@@ -139,6 +152,19 @@ test("acquireLock: a stale pidfile is reclaimed", async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
+// Regression for the create→stamp race (adv-1 / correctness P2): an EEXIST with
+// an EMPTY pidfile means a peer is mid-create — it must NOT be treated as stale
+// and unlinked, or both starters would acquire and spawn.
+test("acquireLock: an empty pidfile is NOT reclaimed (peer mid-create)", async () => {
+  const dir = await tmp("wc-lock-")
+  const pidfile = join(dir, "daemon.pid")
+  writeFileSync(pidfile, "") // exists but unstamped
+  const r = acquireLock(pidfile)
+  expect(r.acquired).toBe(false) // back off, don't delete the peer's lock
+  expect(existsSync(pidfile)).toBe(true) // peer's file left intact
+  await rm(dir, { recursive: true, force: true })
+})
+
 test("releaseLock unlinks and is idempotent", async () => {
   const dir = await tmp("wc-lock-")
   const pidfile = join(dir, "daemon.pid")
@@ -151,18 +177,83 @@ test("releaseLock unlinks and is idempotent", async () => {
 
 // --- U3: lifecycle --------------------------------------------------------
 
-test("startDaemon refuses without a .whoachart.env", async () => {
+test("startDaemon refuses without a .whoachart.env, naming the file", async () => {
   const dir = await tmp("wc-life-")
   const paths = defaultPaths(59991, dir)
   const r = await startDaemon(paths)
   expect(r.status).toBe("no-config")
+  if (r.status === "no-config") expect(r.envfile).toBe(paths.envfile)
   await rm(dir, { recursive: true, force: true })
+})
+
+test("startDaemon reports port-busy-foreign when the port is held by a non-daemon", async () => {
+  const dir = await tmp("wc-life-")
+  const port = await freePort()
+  const paths = defaultPaths(port, dir)
+  await writeFile(paths.envfile, `WHOACHART_PORT=${port}\n`)
+  const squatter = Bun.serve({ port, fetch: () => new Response("nope") })
+  try {
+    const r = await startDaemon(paths)
+    expect(r.status).toBe("port-busy-foreign")
+    if (r.status === "port-busy-foreign") expect(r.port).toBe(port)
+    // Must not have left a pidfile behind — nothing was launched.
+    expect(existsSync(paths.pidfile)).toBe(false)
+  } finally {
+    squatter.stop(true)
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test("stopDaemon reports not-running when nothing is up", async () => {
   const dir = await tmp("wc-life-")
   const r = await stopDaemon(defaultPaths(59992, dir))
   expect(r.status).toBe("not-running")
+  await rm(dir, { recursive: true, force: true })
+})
+
+test("stopDaemon clears a stale pidfile (recorded pid is dead)", async () => {
+  const dir = await tmp("wc-life-")
+  const paths = defaultPaths(59993, dir)
+  const { mkdir } = await import("node:fs/promises")
+  await mkdir(join(dir, ".whoachart"), { recursive: true })
+  writeFileSync(paths.pidfile, String(deadPid()))
+  const r = await stopDaemon(paths)
+  expect(r.status).toBe("not-running")
+  expect(existsSync(paths.pidfile)).toBe(false) // stale file cleaned up
+  await rm(dir, { recursive: true, force: true })
+})
+
+// formatStatus rendering (pure function, every branch).
+test("formatStatus renders stopped, running, and foreign-listener states", () => {
+  expect(formatStatus({ running: false, listening: false, port: 5330, reachable: false })).toContain("stopped")
+  const running = formatStatus({
+    running: true, listening: true, port: 5330, pid: 4242, uptimeSec: 65,
+    head: "abc1234", gitState: "up to date with origin/main", charts: ["a", "b"], reachable: true,
+  })
+  expect(running).toContain("running")
+  expect(running).toContain("4242")
+  expect(running).toContain("abc1234")
+  expect(running).toContain("charts:   2")
+  // Listening but /api/charts didn't answer → foreign-listener hint.
+  const foreign = formatStatus({ running: false, listening: true, port: 5330, reachable: false })
+  expect(foreign).toContain("foreign listener")
+})
+
+// runDaemonCommand message/exit-code mapping (the CLI-facing layer), driven
+// against a temp-dir paths override so no real daemon is touched.
+test("runDaemonCommand maps results to exit codes", async () => {
+  const dir = await tmp("wc-cmd-")
+  const paths = defaultPaths(59994, dir)
+  // no .whoachart.env → start fails (1)
+  expect(await runDaemonCommand("start", 59994, { paths })).toBe(1)
+  // nothing running → stop is a clean no-op (0)
+  expect(await runDaemonCommand("stop", 59994, { paths })).toBe(0)
+  // status always succeeds as a query (0)
+  expect(await runDaemonCommand("status", 59994, { paths })).toBe(0)
+  expect(await runDaemonCommand("status", 59994, { paths, json: true })).toBe(0)
+  // unknown action → usage + error (1); no action → usage (0)
+  expect(await runDaemonCommand("bogus", 59994, { paths })).toBe(1)
+  expect(await runDaemonCommand(undefined, 59994, { paths })).toBe(0)
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -209,6 +300,21 @@ test("startDaemon → statusDaemon(running) → stopDaemon(port frees)", async (
     const again = await startDaemon(paths)
     expect(again.status).toBe("already-running")
     if (again.status === "already-running") expect(again.pid).toBe(started.pid)
+
+    // restart: a fresh daemon (new pid), port reclaimed continuously.
+    const restarted = await restartDaemon(paths)
+    expect(restarted.stop.status).toBe("stopped")
+    expect(restarted.start.status).toBe("started")
+    if (restarted.start.status === "started") {
+      expect(restarted.start.pid).not.toBe(started.pid)
+      expect(readPid(paths.pidfile)).toBe(restarted.start.pid)
+    }
+    let s2 = await statusDaemon(paths)
+    for (let i = 0; i < 80 && !s2.reachable; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+      s2 = await statusDaemon(paths)
+    }
+    expect(s2.running).toBe(true)
 
     const stopped = await stopDaemon(paths)
     expect(stopped.status).toBe("stopped")

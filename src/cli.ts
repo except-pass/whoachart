@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
-export const DEFAULT_PORT = 5330
+import { DEFAULT_PORT } from "./types"
+export { DEFAULT_PORT } // re-exported for existing importers (main.ts, tests)
 
 export interface CliArgs {
   cmd: string
   action?: string // sub-action for multi-verb commands (e.g. `daemon <action>`)
+  json?: boolean // `--json`: machine-readable output (e.g. `daemon status --json`)
   chart?: string
   marble?: string
   context?: Record<string, unknown>
@@ -20,7 +22,11 @@ export function parseArgs(argv: string[]): CliArgs {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a.startsWith("--")) {
-      flags.set(a.slice(2), argv[++i] ?? "")
+      const key = a.slice(2)
+      // `--json` is a valueless boolean — don't swallow the next token as its
+      // value (every other flag here is key+value), so `--json --port N` works.
+      if (key === "json") flags.set(key, "true")
+      else flags.set(key, argv[++i] ?? "")
     } else {
       positional.push(a)
     }
@@ -36,6 +42,7 @@ export function parseArgs(argv: string[]): CliArgs {
   const args: CliArgs = { cmd, port }
 
   if (cmd === "daemon") args.action = positional[1]
+  if (flags.has("json")) args.json = true
   if (cmd === "submit" || cmd === "marbles") args.chart = positional[1]
   if (cmd === "signal" || cmd === "annotate") { args.chart = positional[1]; args.marble = positional[2] }
   if (flags.has("next")) args.next = flags.get("next")
@@ -65,7 +72,7 @@ async function main(argv: string[]): Promise<void> {
     // Lifecycle management of the local daemon PROCESS — not an HTTP call to a
     // running one. Owns its own exit code (start-failed, etc.).
     const { runDaemonCommand } = await import("./daemonctl")
-    process.exit(await runDaemonCommand(a.action, a.port))
+    process.exit(await runDaemonCommand(a.action, a.port, { json: a.json }))
   } else if (a.cmd === "charts") {
     const res = await fetch(`${base}/api/charts`)
     console.log(JSON.stringify(await res.json(), null, 2))

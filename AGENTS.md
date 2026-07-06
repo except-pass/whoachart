@@ -24,6 +24,7 @@ Use the project's own words for things — see **`CONCEPTS.md`** for the domain 
 | `lint.ts` | advisory static analysis (warnings; never blocks a register) |
 | `store.ts` | marble persistence (disk is authoritative) |
 | `cron.ts` · `scheduler.ts` · `supervisor.ts` | automation: triggers + supervisor sessions |
+| `daemonctl.ts` | daemon process lifecycle for the CLI — `daemon start/stop/restart/status`, pidfile lock, detached spawn |
 | `ui/` | the web UI — server-rendered shell (`page.ts`) + framework-free vanilla JS (`public/*.js`) |
 | `view/` | `viewState`, `logBuffer`, `layout` (in-memory state the UI polls) |
 
