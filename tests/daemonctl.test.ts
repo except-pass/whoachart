@@ -244,16 +244,39 @@ test("formatStatus renders stopped, running, and foreign-listener states", () =>
 test("runDaemonCommand maps results to exit codes", async () => {
   const dir = await tmp("wc-cmd-")
   const paths = defaultPaths(59994, dir)
+  // Stub the systemd check to "unmanaged" so this test is deterministic
+  // regardless of the box it runs on (a dev box may have the real unit active).
+  const o = { paths, systemdUnit: () => null }
   // no .whoachart.env → start fails (1)
-  expect(await runDaemonCommand("start", 59994, { paths })).toBe(1)
+  expect(await runDaemonCommand("start", 59994, o)).toBe(1)
   // nothing running → stop is a clean no-op (0)
-  expect(await runDaemonCommand("stop", 59994, { paths })).toBe(0)
+  expect(await runDaemonCommand("stop", 59994, o)).toBe(0)
   // status always succeeds as a query (0)
-  expect(await runDaemonCommand("status", 59994, { paths })).toBe(0)
-  expect(await runDaemonCommand("status", 59994, { paths, json: true })).toBe(0)
+  expect(await runDaemonCommand("status", 59994, o)).toBe(0)
+  expect(await runDaemonCommand("status", 59994, { ...o, json: true })).toBe(0)
   // unknown action → usage + error (1); no action → usage (0)
-  expect(await runDaemonCommand("bogus", 59994, { paths })).toBe(1)
-  expect(await runDaemonCommand(undefined, 59994, { paths })).toBe(0)
+  expect(await runDaemonCommand("bogus", 59994, o)).toBe(1)
+  expect(await runDaemonCommand(undefined, 59994, o)).toBe(0)
+  await rm(dir, { recursive: true, force: true })
+})
+
+// The systemd guard: when a unit manages the daemon, mutating verbs refuse
+// (so the CLI can't spawn a competitor systemd crash-loops against); status
+// stays open; --force overrides. Uses the injectable seam so no real systemd.
+test("runDaemonCommand refuses start/stop/restart when systemd-managed", async () => {
+  const dir = await tmp("wc-sysd-")
+  const paths = defaultPaths(59995, dir)
+  const managed = () => "whoachart-daemon.service"
+  for (const action of ["start", "stop", "restart"]) {
+    expect(await runDaemonCommand(action, 59995, { paths, systemdUnit: managed })).toBe(1)
+  }
+  // --force bypasses the guard: `stop` then reaches "not-running" (0), whereas
+  // the guard alone would have returned 1 — proving the override fell through.
+  expect(await runDaemonCommand("stop", 59995, { paths, systemdUnit: managed, force: true })).toBe(0)
+  // status is read-only → always allowed even under systemd management.
+  expect(await runDaemonCommand("status", 59995, { paths, systemdUnit: managed })).toBe(0)
+  // No unit managing → verbs proceed (stop on nothing → 0).
+  expect(await runDaemonCommand("stop", 59995, { paths, systemdUnit: () => null })).toBe(0)
   await rm(dir, { recursive: true, force: true })
 })
 

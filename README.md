@@ -194,6 +194,12 @@ whoachart daemon stop       # SIGTERM (3s grace) → SIGKILL fallback → free t
 is missing, if the daemon is already running, or if the port is held by a daemon
 it didn't start. The pid is tracked in `.whoachart/daemon.pid`.
 
+**If the daemon is supervised by systemd** (a `whoachart-daemon.service` unit),
+`start`/`stop`/`restart` refuse and point you at `sudo systemctl restart
+whoachart-daemon` — managing it with both would have the CLI daemon and the
+`Restart=always` unit fight over the port. Use `whoachart daemon status` to
+inspect it, and `--force` only if you've disabled the unit.
+
 ---
 
 ## Triggers, registration & supervisors

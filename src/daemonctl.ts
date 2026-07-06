@@ -456,6 +456,35 @@ function formatUptime(sec: number): string {
   return `${s}s`
 }
 
+// --- systemd guard --------------------------------------------------------
+
+// Report `systemctl is-active <unit>` ("active" | "activating" | "inactive" |
+// "failed" | "unknown"). is-active exits non-zero for anything but active, and
+// execFileSync throws on non-zero — but the state is still on stdout, so read it
+// from the error too. Returns "unknown" when systemctl is absent (non-systemd
+// box), which the caller treats as "not managed".
+function systemdUnitState(unit: string): string {
+  try {
+    return execFileSync("systemctl", ["is-active", unit], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }).trim()
+  } catch (err) {
+    const out = (err as { stdout?: Buffer | string }).stdout
+    return (out ? out.toString().trim() : "") || "unknown"
+  }
+}
+
+// If a systemd unit is actively managing a whoachart daemon on this box, return
+// its name. The CLI's process-management verbs then refuse rather than spawn a
+// competitor that a `Restart=always` supervisor would crash-loop against (the
+// exact failure this guards). Conventional unit names only; a box without such a
+// unit (or without systemd) returns null and the CLI manages the daemon itself.
+export function systemdManagedUnit(): string | null {
+  for (const unit of ["whoachart-daemon.service", "whoachart.service"]) {
+    const state = systemdUnitState(unit)
+    if (state === "active" || state === "activating") return unit
+  }
+  return null
+}
+
 // --- CLI entrypoint -------------------------------------------------------
 
 // One place that turns a StartResult into human text + exit code, so `start`
@@ -506,10 +535,27 @@ function describeStopResult(r: StopResult): [string, boolean] {
 export async function runDaemonCommand(
   action: string | undefined,
   port: number,
-  opts: { json?: boolean; paths?: DaemonPaths } = {},
+  opts: { json?: boolean; force?: boolean; paths?: DaemonPaths; systemdUnit?: () => string | null } = {},
 ): Promise<number> {
   const paths = opts.paths ?? defaultPaths(port)
   const json = opts.json ?? false
+
+  // Refuse to MANAGE (start/stop/restart) a systemd-supervised daemon — the CLI
+  // would spawn a competitor the supervisor crash-loops against. `status` is
+  // read-only and always allowed. `--force` overrides (e.g. after disabling the
+  // unit). The check is injectable for tests.
+  if (action === "start" || action === "stop" || action === "restart") {
+    const unit = (opts.systemdUnit ?? systemdManagedUnit)()
+    if (unit && !opts.force) {
+      const name = unit.replace(/\.service$/, "")
+      console.error(
+        `whoachart daemon on this box is managed by systemd (${unit}) — use 'sudo systemctl ${action} ${name}' instead. ` +
+          `Running 'whoachart daemon ${action}' would spawn a competing daemon that systemd crash-loops against. Pass --force to override.`,
+      )
+      return 1
+    }
+  }
+
   switch (action) {
     case "start": {
       const r = await startDaemon(paths)
@@ -552,7 +598,7 @@ export async function runDaemonCommand(
       return 0
     }
     default:
-      console.log("usage: whoachart daemon <start|stop|restart|status> [--port N] [--json]")
+      console.log("usage: whoachart daemon <start|stop|restart|status> [--port N] [--json] [--force]")
       return action ? 1 : 0
   }
 }
