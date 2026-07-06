@@ -101,6 +101,14 @@ export interface DaemonOpts {
   // id is exposed to shell nodes as WHOACHART_TINSTAR_SPACE, and the daemon
   // removes its widgets on SIGTERM/SIGINT.
   space?: string
+  // Auto-place one Tinstar browser-widget per chart on the canvas at start
+  // (WHOACHART_WIDGETS=1). Default OFF: the daemon serving a chart shouldn't
+  // push it onto the canvas — charts reach the canvas via the Tinstar plugin's
+  // chart-picker on demand. Left off, repeated/varied daemon launches used to
+  // pile up ghost widgets (each a proxy target that ECONNREFUSEs when the
+  // daemon is down). On → the ensure/teardown loop runs (sandbox IT relies on
+  // it); pair with `space` so the footprint tears down cleanly on shutdown.
+  autoWidgets?: boolean
 }
 
 interface ChartRuntime {
@@ -489,7 +497,8 @@ export class Daemon {
   private async installRuntime(chart: Chart, file: string): Promise<ChartRuntime> {
     const rt = await this.buildRuntime(chart, file)
     this.runtimes.set(chart.name, rt)
-    this.ensureWidgetLoop(chart)
+    // Off by default — serving a chart doesn't mean shoving it onto the canvas.
+    if (this.opts.autoWidgets) this.ensureWidgetLoop(chart)
     this.armTriggers(chart)
     return rt
   }

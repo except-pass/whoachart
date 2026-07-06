@@ -46,6 +46,7 @@ async function makeDaemon(canvas = new FakeCanvas()) {
     launcher: new FakeLauncher(),
     baseUrl: "http://localhost:5330",
     publicUrl: "http://tailnet:5331",
+    autoWidgets: true, // this suite asserts the widget-ensure/pan flow
   })
   await d.start()
   return { d, canvas }

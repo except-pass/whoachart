@@ -39,6 +39,7 @@ async function makeDaemon(opts: { space?: string; canvas?: FakeCanvas } = {}) {
     baseUrl: "http://localhost:5330",
     publicUrl: "http://tailnet:5331",
     space: opts.space,
+    autoWidgets: true, // this suite asserts widget placement + teardown
   })
   await d.start()
   return { d, canvas }

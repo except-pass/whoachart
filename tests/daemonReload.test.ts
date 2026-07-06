@@ -38,6 +38,7 @@ async function makeDaemon(canvas = new FakeCanvas()) {
     launcher: new FakeLauncher(),
     baseUrl: "http://localhost:5330",
     publicUrl: "http://tailnet:5331",
+    autoWidgets: true, // this suite asserts a widget is ensured per new chart
   })
   await d.start()
   return { d, dir, canvas }

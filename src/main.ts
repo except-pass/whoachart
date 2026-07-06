@@ -70,6 +70,10 @@ async function main(): Promise<void> {
     // that Tinstar space and tear them down on shutdown — keeps dev/test noise
     // off the primary workspace.
     space: process.env.WHOACHART_SPACE || undefined,
+    // Off by default: the daemon does NOT auto-place chart widgets on the canvas
+    // at start (that piled up ghost widgets across restarts). Opt in with
+    // WHOACHART_WIDGETS=1 — best paired with WHOACHART_SPACE so they tear down.
+    autoWidgets: process.env.WHOACHART_WIDGETS === "1",
     // Supervisor sessions land in this Tinstar space (distinct from `space`,
     // which is widgets only). Unset → Tinstar's active space.
     agentSpace: process.env.WHOACHART_AGENT_SPACE || undefined,

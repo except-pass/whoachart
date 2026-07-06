@@ -167,6 +167,7 @@ All optional — sensible defaults shown.
 | `WHOACHART_PORT` | `5330` | Port the daemon binds |
 | `WHOACHART_PUBLIC_URL` | `http://localhost:<port>` | URL browsers use to reach the daemon (set this on a tailnet/remote box — Bun binds `0.0.0.0`, so no port-forwarding needed) |
 | `TINSTAR_URL` | `http://localhost:5273` | Tinstar dashboard to post chart widgets to |
+| `WHOACHART_WIDGETS` | (off) | `1` auto-places one Tinstar browser-widget per chart on the canvas at start. Off by default — serving a chart no longer pushes it onto the canvas (use the Tinstar plugin's chart-picker on demand instead). Pair with `WHOACHART_SPACE` so the widgets tear down on shutdown |
 | `WHOACHART_SPACE` | (none) | Confine all browser widgets to one Tinstar space and tear them down on shutdown — keeps dev/test noise off your main canvas |
 | `WHOACHART_AGENT_SPACE` | (none) | Tinstar space supervisor sessions are spawned into (distinct from `WHOACHART_SPACE`, which is widgets only) |
 | `WHOACHART_WATCH` | (off) | `1` auto-picks-up chart files dropped into the store dir (no restart) |

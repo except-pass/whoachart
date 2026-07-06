@@ -57,6 +57,8 @@ itTest("daemon places its widget in the sandbox space; teardown removes it", asy
     baseUrl: "http://localhost:5330",
     publicUrl: "http://localhost:5330",
     space: SPACE,
+    // This test asserts the daemon→widget→teardown flow, which is opt-in.
+    autoWidgets: true,
   })
   await daemon.start()
 
