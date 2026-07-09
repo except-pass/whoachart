@@ -21,6 +21,16 @@ async function resolveCharts(spec: string): Promise<string[]> {
   return out
 }
 
+// Auto-pickup of dropped chart files is ON by default — the whole point is that
+// you never have to remember `whoachart reload`, and forgetting it fails SILENTLY
+// (the chart simply never appears). Opt out with exactly WHOACHART_WATCH=0; any
+// other value, including unset, watches. Kept a named seam rather than an inline
+// env check so the default is pinned by a test — an accidental re-inversion here
+// is invisible at runtime until someone drops a chart and it doesn't load.
+export function shouldWatch(env: Record<string, string | undefined> = process.env): boolean {
+  return env.WHOACHART_WATCH !== "0"
+}
+
 // The writable chart store is a single directory. Use WHOACHART_CHARTS_DIR when
 // set; otherwise, if WHOACHART_CHARTS is a lone directory entry (the common
 // case), that directory IS the store. A multi-entry / explicit-file spec has no
@@ -95,11 +105,14 @@ async function main(): Promise<void> {
     })
   }
   createControlApi(daemon, port)
-  // Opt-in: auto-pick-up of chart files dropped into the store dir (no restart).
-  // Needs a writable store dir; the manual POST /api/charts/reload always works.
-  if (process.env.WHOACHART_WATCH === "1") {
+  // Auto-pick-up of chart files dropped into the store dir (no restart), on by
+  // default. Needs a writable store dir; a multi-entry / explicit-file
+  // WHOACHART_CHARTS has no single owning dir, so we say so out loud rather than
+  // let auto-pickup look armed when it isn't. The manual POST /api/charts/reload
+  // always works, watcher or not.
+  if (shouldWatch()) {
     if (chartsDir) daemon.watchCharts()
-    else console.log("[whoachart] WHOACHART_WATCH=1 ignored — no chart store dir (set WHOACHART_CHARTS_DIR)")
+    else console.log("[whoachart] chart auto-pickup off — no chart store dir (set WHOACHART_CHARTS_DIR)")
   }
   console.log(`[whoachart] daemon up on :${port} — charts: ${daemon.charts().join(", ") || "(none)"}`)
   for (const e of daemon.bootErrors) {
