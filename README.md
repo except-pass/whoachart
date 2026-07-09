@@ -146,6 +146,7 @@ The CLI talks to a running daemon over HTTP (default port `5330`, override with 
 | Command | What it does |
 | --- | --- |
 | `whoachart charts` | List loaded charts |
+| `whoachart reload` | Rescan the store dir for new chart files (additive; usually unnecessary — see [Adding a chart](#adding-a-chart)) |
 | `whoachart submit <chart> [--context json] [--workpiece path] [--start node]` | Drop a new marble into a chart |
 | `whoachart marbles <chart>` | List marbles and their positions |
 | `whoachart signal <chart> <marble> --next <edge> [--merge json]` | Manually advance a waiting marble |
@@ -170,7 +171,41 @@ All optional — sensible defaults shown.
 | `WHOACHART_WIDGETS` | (off) | `1` auto-places one Tinstar browser-widget per chart on the canvas at start. Off by default — serving a chart no longer pushes it onto the canvas (use the Tinstar plugin's chart-picker on demand instead). Pair with `WHOACHART_SPACE` so the widgets tear down on shutdown |
 | `WHOACHART_SPACE` | (none) | Confine all browser widgets to one Tinstar space and tear them down on shutdown — keeps dev/test noise off your main canvas |
 | `WHOACHART_AGENT_SPACE` | (none) | Tinstar space supervisor sessions are spawned into (distinct from `WHOACHART_SPACE`, which is widgets only) |
-| `WHOACHART_WATCH` | (off) | `1` auto-picks-up chart files dropped into the store dir (no restart) |
+| `WHOACHART_WATCH` | `1` (on) | Auto-picks-up chart files dropped into the store dir (no restart). Set `0` to disable. Needs a store dir — see `WHOACHART_CHARTS_DIR` |
+
+### Adding a chart
+
+Drop a `.yaml` into the chart-store dir. The daemon notices and brings it live —
+no restart, no reload:
+
+```bash
+mv my-chart.yaml charts/            # goes live within ~500ms
+whoachart charts                    # it's there
+```
+
+Pickup is **additive only**. A file whose chart name is already live is never
+re-read, so editing a running chart in place is a no-op — the daemon keeps
+serving the old definition. Edits and deletes are explicit, because both can
+strand marbles that are mid-flight:
+
+| You want to | Do this |
+| --- | --- |
+| Add a chart | Move the file in — automatic |
+| Change a live chart | `PUT /api/charts/<name>` (refuses with `409` if a marble sits on a node the edit removes) |
+| Remove a live chart | `DELETE /api/charts/<name>` |
+| Force a rescan now | `whoachart reload` — a ~20ms additive rescan; it does **not** restart the daemon |
+
+> **Draft new charts outside the store dir, then move them in.** A `mv` is one
+> atomic rename, so the daemon only ever sees a complete file. Writing a new
+> chart directly in the store dir means each save is a pickup attempt: an
+> incomplete-but-valid draft can go live early, and — since pickup is
+> additive-only — your later saves are then ignored until you `PUT` or restart.
+> Bad YAML is harmless (it's logged per-file and skipped, never fatal).
+
+Set `WHOACHART_WATCH=0` to turn auto-pickup off and drive it by hand with
+`whoachart reload`. Auto-pickup needs a single writable store dir; if
+`WHOACHART_CHARTS` names several dirs or an explicit file, the daemon says so at
+startup and stays in manual mode.
 
 ---
 

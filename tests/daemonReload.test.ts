@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { writeFile, mkdtemp } from "node:fs/promises"
 import { Daemon } from "../src/daemon"
+import { shouldWatch } from "../src/main"
 import { ChartError } from "../src/chartStore"
 import { clearRegistry } from "../src/registry"
 import { FakeCanvas, FakeLauncher } from "./fakes"
@@ -123,6 +124,42 @@ test("boot skips a malformed chart instead of crashing, and records it in bootEr
   // exactly once, not double-loaded by the store-dir loop after the explicit
   // loop's install failed (the `attempted` guard, not just `runtimes.has`).
   expect(d.bootErrors.filter((e) => e.name === "broken")).toHaveLength(1)
+})
+
+// The default is the feature: dropping a chart in must go live with no reload.
+// Pinned here because an inverted gate is silent at runtime — nothing errors,
+// charts just stop appearing.
+test("auto-pickup is on by default and opts out only on exactly WHOACHART_WATCH=0", () => {
+  expect(shouldWatch({})).toBe(true) // unset → watch
+  expect(shouldWatch({ WHOACHART_WATCH: "0" })).toBe(false) // the one opt-out
+  expect(shouldWatch({ WHOACHART_WATCH: "1" })).toBe(true) // legacy explicit opt-in still watches
+  // Not a truthiness check: only "0" disables, so a stray value can't silently
+  // switch auto-pickup off and leave the user typing `whoachart reload` forever.
+  expect(shouldWatch({ WHOACHART_WATCH: "" })).toBe(true)
+  expect(shouldWatch({ WHOACHART_WATCH: "false" })).toBe(true)
+})
+
+// Guards the claim that makes default-on safe for in-place editing: the watcher
+// is additive-only, so re-saving a chart that is ALREADY live never re-installs
+// it (and so can never swap a half-typed file in under running marbles). Edits
+// stay an explicit PUT.
+test("watchCharts ignores in-place edits to an already-live chart", async () => {
+  const { d, dir } = await makeDaemon()
+  const stop = d.watchCharts(20)
+  try {
+    // Rewrite `first` (live since boot) with a chart that would NOT parse. If the
+    // watcher ever stopped skipping live names, this would surface as a load error
+    // or a swapped runtime; additive-only means it is simply never read.
+    await writeFile(join(dir, "first.yaml"), "name: first\nnodes: [oops not a node]\n")
+    await writeFile(join(dir, "trigger.yaml"), chart("trigger")) // force a rescan
+    await waitFor(
+      async () => (d.charts().includes("trigger") ? true : null),
+      { label: "watcher rescans after the edit" },
+    )
+    expect(d.charts().sort()).toEqual(["first", "trigger"]) // `first` still live, untouched
+  } finally {
+    stop()
+  }
 })
 
 test("loadNewCharts requires a chart store (501 when none configured)", async () => {
