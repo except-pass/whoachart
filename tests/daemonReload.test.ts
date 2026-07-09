@@ -174,3 +174,51 @@ test("loadNewCharts requires a chart store (501 when none configured)", async ()
   await d.start()
   await expect(d.loadNewCharts()).rejects.toThrow(ChartError)
 })
+
+// --- edited-but-skipped charts are REPORTED, not swallowed -------------------
+// Pickup stays additive-only (an in-place edit can strand mid-flight marbles, so
+// only PUT reloads). What these pin is the signal: before, an ignored edit and a
+// genuinely-empty rescan both returned {loaded: []} with a 200, so a rescan that
+// silently discarded your change was indistinguishable from success.
+
+test("loadNewCharts reports an edited live chart in `skipped` and still does not reload it", async () => {
+  const { d, dir } = await makeDaemon()
+  const before = d.def("first").nodes.length
+
+  // Edit `first` in place: add a node. Additive-only pickup must ignore the edit.
+  await writeFile(join(dir, "first.yaml"), chart("first").replace("edges:", "  - id: extra\n    type: end\n    config: { outcome: success }\nedges:"))
+
+  const r = await d.loadNewCharts()
+  expect(r.loaded).toEqual([])                  // nothing new
+  expect(r.skipped).toEqual(["first"])          // ...but we SAW the edit and said so
+  expect(r.errors).toEqual([])
+  expect(d.def("first").nodes.length).toBe(before) // old definition still served
+})
+
+test("an untouched live chart is not reported as skipped", async () => {
+  const { d } = await makeDaemon()
+  const r = await d.loadNewCharts()
+  expect(r.loaded).toEqual([])
+  expect(r.skipped).toEqual([]) // nothing changed on disk -> nothing to report
+})
+
+test("a chart stops being reported as skipped once PUT reconciles file and runtime", async () => {
+  const { d, dir } = await makeDaemon()
+  const edited = chart("first").replace("edges:", "  - id: extra\n    type: end\n    config: { outcome: success }\nedges:")
+  await writeFile(join(dir, "first.yaml"), edited)
+  expect((await d.loadNewCharts()).skipped).toEqual(["first"])
+
+  await d.updateChart("first", edited) // the sanctioned edit path
+  expect((await d.loadNewCharts()).skipped).toEqual([]) // file and runtime agree again
+  expect(d.def("first").nodes.some((n: { id: string }) => n.id === "extra")).toBe(true)
+})
+
+test("an unreadable/unparseable edit is reported as skipped, never as an error or a crash", async () => {
+  const { d, dir } = await makeDaemon()
+  // Hashing does not parse, so a corrupt live chart is still detectable as changed.
+  await writeFile(join(dir, "first.yaml"), "name: first\nnodes: [oops not a node]\n")
+  const r = await d.loadNewCharts()
+  expect(r.skipped).toEqual(["first"])
+  expect(r.errors).toEqual([])       // never re-read => never a parse error
+  expect(d.charts()).toContain("first") // and the good definition keeps serving
+})

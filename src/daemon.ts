@@ -122,6 +122,21 @@ interface ChartRuntime {
   // The chart definition file this runtime was loaded from. Update writes back
   // here (so boot-loaded charts stay authoritative); delete unlinks it.
   file: string
+  // sha1 of `file` as it looked when this runtime was built. Pickup is
+  // additive-only, so a rescan never re-reads a live chart — this lets it still
+  // NOTICE that the file changed underneath and say so, instead of skipping in
+  // silence. Empty when the file could not be read (unknown, never reported).
+  sourceHash: string
+}
+
+// Hash a chart file for edit detection. Never throws: a missing/unreadable file
+// yields "" (unknown), which callers treat as "cannot tell" rather than "changed".
+async function hashFile(file: string): Promise<string> {
+  try {
+    return createHash("sha1").update(await readFile(file)).digest("hex")
+  } catch {
+    return ""
+  }
 }
 
 // Marble statuses that block a destructive reload/delete: still in the system,
@@ -243,6 +258,9 @@ function findStart(chart: Chart): string {
 
 export class Daemon {
   private runtimes = new Map<string, ChartRuntime>()
+  // name -> on-disk hash we last warned about, so a rescan storm (one fs event per
+  // save) logs the stale-chart notice once per distinct edit rather than per event.
+  private staleWarned = new Map<string, string>()
   private launcher?: SessionLauncher
   // Wired once in start() and reused by every (re)built runtime so this daemon's
   // launcher/baseUrl never leak through the module-global registry.
@@ -491,7 +509,10 @@ export class Daemon {
     // transition (double-spawn) or corrupt the drain arithmetic.
     this.runManager.attach(chart, marbles)
     await engine.resume()
-    return { chart, engine, store, view, logs, layout: layoutChart(chart), start: findStart(chart), file }
+    // Hash AFTER any caller write-back (updateChart writes the file, then rebuilds),
+    // so a freshly reloaded runtime never looks stale against its own file.
+    const sourceHash = await hashFile(file)
+    return { chart, engine, store, view, logs, layout: layoutChart(chart), start: findStart(chart), file, sourceHash }
   }
 
   private async installRuntime(chart: Chart, file: string): Promise<ChartRuntime> {
@@ -613,13 +634,23 @@ export class Daemon {
   // boot store-dir loop: additive-only (edits/deletes stay with update/delete),
   // skips names already live, and isolates a bad file so one malformed chart
   // can't sink the rescan. Serialized via mutate() like every other swap.
-  async loadNewCharts(): Promise<{ loaded: string[]; errors: { name: string; error: string }[] }> {
+  async loadNewCharts(): Promise<{ loaded: string[]; skipped: string[]; errors: { name: string; error: string }[] }> {
     if (!this.chartStore) throw new ChartError("chart store not configured (set WHOACHART_CHARTS_DIR)", 501)
     return this.mutate(async () => {
       const loaded: string[] = []
+      const skipped: string[] = []
       const errors: { name: string; error: string }[] = []
       for (const name of await this.chartStore!.listNames()) {
-        if (this.runtimes.has(name)) continue
+        const rt = this.runtimes.get(name)
+        if (rt) {
+          // Additive-only: a live chart is NEVER re-read, because an in-place edit
+          // can strand marbles mid-flight (updateChart refuses with 409 instead).
+          // That policy stays. What changes is the silence: an edited-but-skipped
+          // chart used to be indistinguishable from "nothing to do", so a rescan
+          // that ignored your change still reported success. Report it instead.
+          skipped.push(...(await this.noteIfStale(name, rt)))
+          continue
+        }
         try {
           const file = await this.chartStore!.resolvePath(name) // honor a legacy .yml
           const chart = parseChart(await readFile(file, "utf8"))
@@ -630,11 +661,40 @@ export class Daemon {
           errors.push({ name, error: errMsg(err) })
         }
       }
-      return { loaded, errors }
+      return { loaded, skipped, errors }
     })
   }
 
-  // Opt-in (WHOACHART_WATCH=1): auto-rescan the store dir whenever a file lands,
+  // Returns [name] when `name`'s store-dir file has changed since its runtime was
+  // built, else []. Logs at most once per distinct on-disk content, so editing in a
+  // loop (each save fires the watcher) does not spam the journal.
+  //
+  // Only compares against the file this runtime was actually loaded from. A chart
+  // present in BOTH the explicit WHOACHART_CHARTS list and the store dir resolves to
+  // two different paths; that is the double-load case, deliberately ignored, not an edit.
+  private async noteIfStale(name: string, rt: ChartRuntime): Promise<string[]> {
+    let file: string
+    try {
+      file = await this.chartStore!.resolvePath(name)
+    } catch {
+      return []
+    }
+    if (file !== rt.file) return []
+    const onDisk = await hashFile(file)
+    // "" = unreadable, and an empty stored hash means we never knew. Either way we
+    // cannot claim it changed — stay quiet rather than cry wolf.
+    if (!onDisk || !rt.sourceHash || onDisk === rt.sourceHash) {
+      this.staleWarned.delete(name)
+      return []
+    }
+    if (this.staleWarned.get(name) !== onDisk) {
+      this.staleWarned.set(name, onDisk)
+      logLine(name, `changed on disk — live definition UNCHANGED (pickup is additive-only). PUT /api/charts/${name} to hot-reload.`)
+    }
+    return [name]
+  }
+
+  // On by default (set WHOACHART_WATCH=0 to disable): auto-rescan the store dir whenever a file lands,
   // so dropping a chart in goes live with no manual reload. Coalesces a burst of
   // fs events (editor temp files, tmp+rename publishes) into one loadNewCharts()
   // via a trailing debounce, and skips overlapping rescans. Returns a stop fn.
@@ -749,6 +809,7 @@ export class Daemon {
         const rt = await this.buildRuntime(chart, existing.file)
         this.runtimes.set(name, rt)
         this.armTriggers(chart)
+        this.staleWarned.delete(name) // the file and the runtime agree again
       } catch (err) {
         await existing.engine.resume()
         throw new ChartError(`chart "${name}" reload failed during rebuild: ${errMsg(err)}`, 503)

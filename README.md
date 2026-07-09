@@ -195,6 +195,21 @@ strand marbles that are mid-flight:
 | Remove a live chart | `DELETE /api/charts/<name>` |
 | Force a rescan now | `whoachart reload` — a ~20ms additive rescan; it does **not** restart the daemon |
 
+A skipped edit is **reported, not swallowed**. When a rescan sees that a live
+chart's file changed on disk, it leaves the running definition alone (as above)
+and names the file in `skipped`, alongside a one-line log notice:
+
+```bash
+curl -X POST localhost:5330/api/charts/reload
+# {"loaded":[],"skipped":["my-chart"],"errors":[]}
+#                ^ your edit was seen and NOT applied — PUT it to go live
+```
+
+Without this, an ignored edit and a rescan with genuinely nothing to do both
+returned `{"loaded":[]}` and `200`, which reads as success. The log notice fires
+once per distinct edit, not once per filesystem event, so editing in a loop does
+not spam the journal.
+
 > **Draft new charts outside the store dir, then move them in.** A `mv` is one
 > atomic rename, so the daemon only ever sees a complete file. Writing a new
 > chart directly in the store dir means each save is a pickup attempt: an

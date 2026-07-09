@@ -143,6 +143,10 @@ export function createControlApi(daemon: Daemon, port: number, opts: ControlApiO
 
         // POST /api/charts/reload — rescan the store dir and bring live any
         // newly-dropped chart files, no daemon restart. Mutation → loopback-only.
+        // ADDITIVE ONLY: an already-live chart is never re-read (that could strand
+        // in-flight marbles — use PUT /api/charts/:name). Such files come back in
+        // `skipped`, so an ignored edit is distinguishable from "nothing to do":
+        // both used to return {loaded: []} with a 200, which reads as success.
         if (req.method === "POST" && url.pathname === "/api/charts/reload") {
           const blocked = writeGate(addr)
           if (blocked) return blocked
