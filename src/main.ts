@@ -109,7 +109,8 @@ async function main(): Promise<void> {
   // default. Needs a writable store dir; a multi-entry / explicit-file
   // WHOACHART_CHARTS has no single owning dir, so we say so out loud rather than
   // let auto-pickup look armed when it isn't. The manual POST /api/charts/reload
-  // always works, watcher or not.
+  // is always available, watcher or not — but it is additive-only too: neither
+  // path re-reads a chart that is already live. To change one, PUT it.
   if (shouldWatch()) {
     if (chartsDir) daemon.watchCharts()
     else console.log("[whoachart] chart auto-pickup off — no chart store dir (set WHOACHART_CHARTS_DIR)")

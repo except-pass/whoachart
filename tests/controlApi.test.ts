@@ -86,8 +86,16 @@ test("POST /api/charts/reload picks up a chart dropped into the store dir", asyn
     await writeFile(join(dir, "later.yaml"), CHART.replace("name: demo", "name: later"))
     const res = await fetch(`${apiBase}/api/charts/reload`, { method: "POST" })
     expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ loaded: ["later"], errors: [] })
+    expect(await res.json()).toEqual({ loaded: ["later"], skipped: [], errors: [] })
     expect(d.charts().sort()).toEqual(["demo", "later"])
+
+    // An in-place edit of a LIVE chart is still not re-read, but it now comes back
+    // in `skipped` — previously this returned {loaded: []} with a 200, identical to
+    // a rescan that had genuinely nothing to do.
+    await writeFile(join(dir, "later.yaml"), CHART.replace("name: demo", "name: later").replace("config: { outcome: success }", "config: { outcome: failure }"))
+    const res2 = await fetch(`${apiBase}/api/charts/reload`, { method: "POST" })
+    expect(res2.status).toBe(200)
+    expect(await res2.json()).toEqual({ loaded: [], skipped: ["later"], errors: [] })
   } finally {
     srv.stop(true)
   }
