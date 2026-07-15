@@ -58,7 +58,18 @@ export function makeAgentNode(
       // cast mirrors the full schema so the omission is intentional, not a miss.
       const cfg = ctx.node.config as { brief: string; cli_template?: string; project?: string; keep_session?: boolean }
       const edges = ctx.outgoing.map((e) => e.name ?? e.to)
-      const name = `wc-${ctx.marble.chart}-${ctx.marble.id}`.toLowerCase().replace(/[^a-z0-9-]/g, "-")
+      // Session name is scoped to (chart, marble, NODE) — not just (chart, marble).
+      // A marble can pass through several agent nodes in sequence (e.g.
+      // factory-improve's land-ticket -> evaluate -> land-improvements), and a
+      // Tinstar session name is a unique key: a per-marble name made every agent
+      // node on a marble ask for the SAME name, so the second node's spawn 409'd
+      // against the first's still-live session (guaranteed when keep_session skips
+      // teardown, and a teardown race otherwise). The node id keeps distinct nodes
+      // independent. Teardown/focus read the stored `_session` (below), not this
+      // derivation, so they stay correct without change.
+      const name = `wc-${ctx.marble.chart}-${ctx.marble.id}-${ctx.node.id}`
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, "-")
       const { name: sessionName } = await launcher.spawnSession({
         name,
         prompt: buildBrief(ctx.marble, ctx.node, cfg.brief, edges, signalUrlFor(ctx.marble)),
