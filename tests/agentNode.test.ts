@@ -39,9 +39,11 @@ test("agent node spawns a session and blocks the marble", async () => {
   const r = await agent.run(ctx())
   expect(r.block).toBe(true)
   expect(launcher.spawned).toHaveLength(1)
-  expect(launcher.spawned[0].name).toBe("wc-content-m1")
+  // Name is scoped to (chart, marble, NODE id) so multiple agent nodes on one
+  // marble get distinct session names and never 409 against each other.
+  expect(launcher.spawned[0].name).toBe("wc-content-m1-review")
   expect(launcher.spawned[0].color).toBe("#a78bfa") // node color rides along
-  expect((r.merge as any)._session).toBe("wc-content-m1")
+  expect((r.merge as any)._session).toBe("wc-content-m1-review")
 })
 
 test("the brief tells the agent its job, the edges, and how to signal", async () => {

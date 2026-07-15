@@ -15,10 +15,37 @@ A named, thematically-linked set of Charts the operator views together, declared
 A whoachart pipeline declared as YAML — a set of Nodes connected by Edges, plus optional chart-level Triggers, Hooks, and a Supervisor. Each Chart renders as a live, visual node-graph that animates Marbles moving through it. A Chart may belong to a Collection.
 
 ### Node
-A single step in a Chart. A Node does real work when a Marble enters it — running a command, branching on a decision, or marking the Chart's entry or exit. Nodes connect to other Nodes through Edges.
+A single step in a Chart. A Node does real work when a Marble enters it — running a command, branching on a decision, or marking the Chart's entry or exit. Nodes connect to other Nodes through Edges. Every Node has a type that determines what it does when a Marble enters — see Node types.
 
 ### Edge
 A directed, optionally-named connection from one Node to another. When a Marble leaves a Node it traverses exactly one outgoing Edge; a decision Node picks the Edge by name, routing the Marble down one branch.
+
+## Node types
+
+Every Node declares one of seven types, which decides what it does when a Marble enters. Two of them — Human and Agent — pause the Marble as a gate; the other five run and route it onward in a single step.
+
+### Source
+The entry Node where Marbles begin — a Chart's starting point. Inside the flow it does no work of its own and passes the Marble straight to its successor. A Source also declares whether Marbles may be admitted to it through the control API or only by manual submission.
+
+### Shell
+A Node that runs a shell command when a Marble enters, then routes the Marble by that command's result — the outgoing Edge it names and any context it merges back. A command that fails sends the Marble down the failure path. The general-purpose worker among Node types.
+
+### Decision
+A routing-only Node: it runs a script whose sole job is to name the outgoing Edge, branching the Marble without intending any side effect. Rendered as a diamond in the node-graph.
+
+### API
+A Node that makes an outbound HTTP request when a Marble enters and routes the Marble by whether the call succeeded or errored. A declarative alternative to a Shell Node for the common case of calling a service.
+
+### Human
+A gate Node: the Marble blocks here until a person (or a forcing caller) signals which outgoing Edge to take. What the operator sees and the choices offered come from the Node's presentation and its outgoing Edges.
+
+### End
+A terminal Node: it ends the Marble with an outcome — success, failure, or warning — and has no outgoing Edge. Reaching an End is how a Marble leaves the Chart.
+
+### Agent
+A gate Node that hands a Marble's current step to a live agent session: it spawns the session with a brief describing that one step, then blocks the Marble until the agent signals which outgoing Edge to take.
+
+An Agent Node's session belongs to the *step*, not the Marble — one Marble crossing several Agent Nodes gets a distinct session at each. By default the session is torn down once the Marble advances past the gate; a Node may instead keep it alive beyond that.
 
 ## Work in flight
 
@@ -46,3 +73,7 @@ An optional agent session that oversees one Run end-to-end: one hidden, ephemera
 
 ### Run report
 A markdown narrative the Supervisor files when its Run drains: what ran, what it decided at gates, exceptions and how they were handled, and improvement observations. Stored per Run alongside the Chart and readable in the Chart's UI; kept on Chart delete unless purged, like Marble run-state.
+
+## Flagged ambiguities
+
+- "session" names two distinct things that must not be conflated: an **Agent** Node's session works a single Marble's step (one per Agent Node the Marble crosses), while a **Supervisor**'s session oversees a whole Run (one per Run). They have separate identities and lifecycles.
