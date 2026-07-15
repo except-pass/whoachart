@@ -42,11 +42,11 @@ class ConflictLauncher implements SessionLauncher {
   }
 }
 
-// Two agent nodes back-to-back on ONE marble path — the shape that 409'd in
-// production (factory-improve.yaml: land-ticket -> evaluate -> land-improvements).
+// THREE agent nodes back-to-back on ONE marble path — the exact shape that 409'd
+// in production (factory-improve.yaml: land-ticket -> evaluate -> land-improvements).
 // keep_session:true mirrors that chart exactly and makes the collision
-// deterministic: the first node's session is never torn down, so a per-marble
-// (node-blind) name guarantees the second node's spawn hits a live duplicate.
+// deterministic: an earlier node's session is never torn down, so a per-marble
+// (node-blind) name guarantees a later node's spawn hits a live duplicate.
 const KEEP_CHART = `
 name: relay-keep
 nodes:
@@ -61,18 +61,23 @@ nodes:
     type: agent
     name: Second agent
     config: { brief: "Do step two.", keep_session: true }
+  - id: third
+    type: agent
+    name: Third agent
+    config: { brief: "Do step three.", keep_session: true }
   - id: done
     type: end
     config: { outcome: success }
 edges:
   - { from: ingest, to: first }
   - { from: first, to: second, name: go }
-  - { from: second, to: done, name: go }
+  - { from: second, to: third, name: go }
+  - { from: third, to: done, name: go }
 `
 
-// Same two-agent-node shape but with the DEFAULT keep_session (false), so the
+// Same three-agent-node shape but with the DEFAULT keep_session (false), so the
 // daemon fires its (fire-and-forget) teardown between nodes. Per-node naming
-// must make the second spawn collision-free without depending on that teardown
+// must make each later spawn collision-free without depending on that teardown
 // having completed first.
 const DROP_CHART = KEEP_CHART.replace(/relay-keep/, "relay-drop").replace(/, keep_session: true/g, "")
 
@@ -93,7 +98,7 @@ async function makeDaemon(chart: string, name: string, launcher: SessionLauncher
   return d
 }
 
-test("two sequential keep_session agent nodes on one marble don't collide (409 regression)", async () => {
+test("three sequential keep_session agent nodes on one marble don't collide (409 regression)", async () => {
   const launcher = new ConflictLauncher()
   const d = await makeDaemon(KEEP_CHART, "relay-keep", launcher)
   const m = await d.submit("relay-keep", {})
@@ -114,15 +119,33 @@ test("two sequential keep_session agent nodes on one marble don't collide (409 r
   )
   expect(atSecond.status).toBe("blocked") // NOT failed — the crux of the fix
   expect(atSecond.node).toBe("second")
-
-  // Two distinct sessions, each scoped to its node so kept sessions never clash.
   expect(launcher.spawned).toHaveLength(2)
-  const [n1, n2] = launcher.spawned.map((s) => s.name)
-  expect(n1).not.toBe(n2)
-  expect(n1).toContain(m.id)
-  expect(n2).toContain(m.id)
+
+  // ...and a THIRD, matching the real repro chart's land-ticket -> evaluate ->
+  // land-improvements. The third spawn must also clear a still-live first AND
+  // second session.
+  await d.signal("relay-keep", m.id, { next: "go" })
+  const atThird = await waitForStatus(
+    () => d.marble("relay-keep", m.id),
+    ["blocked", "failed"],
+    "third agent node settled",
+  )
+  expect(atThird.status).toBe("blocked")
+  expect(atThird.node).toBe("third")
+
+  // Three distinct sessions, each scoped to its node so kept sessions never clash.
+  expect(launcher.spawned).toHaveLength(3)
+  const [n1, n2, n3] = launcher.spawned.map((s) => s.name)
+  expect(new Set([n1, n2, n3]).size).toBe(3)
+  for (const n of [n1, n2, n3]) expect(n).toContain(m.id)
   expect(n1).toContain("first")
   expect(n2).toContain("second")
+  expect(n3).toContain("third")
+
+  // keep_session:true means the earlier sessions were NEVER torn down — that is
+  // exactly why per-node naming (not teardown) is what averts the collision.
+  expect(launcher.stopped).not.toContain(n1)
+  expect(launcher.stopped).not.toContain(n2)
 
   // The marble finishes the relay end-to-end.
   await d.signal("relay-keep", m.id, { next: "go" })
@@ -130,7 +153,7 @@ test("two sequential keep_session agent nodes on one marble don't collide (409 r
   expect(fin.node).toBe("done")
 })
 
-test("two sequential default (keep_session:false) agent nodes tear down and don't collide", async () => {
+test("three sequential default (keep_session:false) agent nodes tear down and don't collide", async () => {
   const launcher = new ConflictLauncher()
   const d = await makeDaemon(DROP_CHART, "relay-drop", launcher)
   const m = await d.submit("relay-drop", {})
@@ -146,9 +169,19 @@ test("two sequential default (keep_session:false) agent nodes tear down and don'
   expect(atSecond.status).toBe("blocked")
   expect(atSecond.node).toBe("second")
 
-  // First node's session was torn down on signal (default keep_session:false),
-  // and the two spawns still had distinct, non-colliding names.
-  const [n1, n2] = launcher.spawned.map((s) => s.name)
-  expect(n1).not.toBe(n2)
+  await d.signal("relay-drop", m.id, { next: "go" })
+  const atThird = await waitForStatus(
+    () => d.marble("relay-drop", m.id),
+    ["blocked", "failed"],
+    "third agent node settled",
+  )
+  expect(atThird.status).toBe("blocked")
+  expect(atThird.node).toBe("third")
+
+  // Each earlier node's session was torn down on signal (default keep_session:
+  // false), and every spawn still had a distinct, non-colliding name.
+  const [n1, n2, n3] = launcher.spawned.map((s) => s.name)
+  expect(new Set([n1, n2, n3]).size).toBe(3)
   expect(launcher.stopped).toContain(n1)
+  expect(launcher.stopped).toContain(n2)
 })

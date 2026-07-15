@@ -67,6 +67,13 @@ export function makeAgentNode(
       // teardown, and a teardown race otherwise). The node id keeps distinct nodes
       // independent. Teardown/focus read the stored `_session` (below), not this
       // derivation, so they stay correct without change.
+      // NOT covered: a marble that LOOPS BACK into the SAME agent node re-derives
+      // this same name and can still collide with its own prior session — a
+      // deterministic 409 under keep_session:true (the kept session is never torn
+      // down), or a teardown race otherwise. Sequential DISTINCT agent nodes are
+      // the supported shape; agent-node self-loops are not (no current chart does
+      // this). Reusing a session across a re-entry would need launcher-level
+      // resume semantics, out of scope here.
       const name = `wc-${ctx.marble.chart}-${ctx.marble.id}-${ctx.node.id}`
         .toLowerCase()
         .replace(/[^a-z0-9-]/g, "-")
